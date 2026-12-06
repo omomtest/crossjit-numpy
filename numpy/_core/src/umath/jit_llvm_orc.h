@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "generated_crossjit_execution.h"
+#include "jit_ir.h"
 
 #ifdef __cplusplus
 extern "C" {

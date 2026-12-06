@@ -2,72 +2,12 @@
 #define NUMPY_CORE_SRC_UMATH_JIT_KERNEL_H
 
 #include "numpy/arrayobject.h"
-#include "generated_crossjit_execution.h"
-
-_Static_assert(NPY_MAXDIMS == CJ_MAX_RANK, "iteration ABI rank mismatch");
+#include "jit_ir.h"
 
 #define NUMPY_CROSSJIT_MAX_NODES CJ_MAX_NODES
 #define NUMPY_CROSSJIT_MAX_INPUTS CJ_MAX_INPUTS
-#define NUMPY_CROSSJIT_MAX_SLOTS \
-    (NUMPY_CROSSJIT_MAX_INPUTS + NUMPY_CROSSJIT_MAX_NODES)
+#define NUMPY_CROSSJIT_MAX_SLOTS CJ_MAX_SLOTS
 
-/* Provider-owned iteration projection shared with descriptor-driven generated
- * registry lookup.  These values are not part of the CPython Host ABI. */
-#define NUMPY_CROSSJIT_ITERATION_DESCRIPTOR_VERSION 1
-
-typedef enum {
-    NUMPY_CROSSJIT_ITERATION_FLAT = 1,
-    NUMPY_CROSSJIT_ITERATION_OUTER_INNER = 2,
-} NumpyCrossJitIterationRankClass;
-
-typedef enum {
-    NUMPY_CROSSJIT_OUTER_NONE = 0,
-    NUMPY_CROSSJIT_OUTER_AFFINE_ROWS = 1,
-    NUMPY_CROSSJIT_OUTER_GENERAL = 2,
-} NumpyCrossJitOuterShapeClass;
-
-typedef enum {
-    NUMPY_CROSSJIT_BROADCAST_NONE = 0,
-    NUMPY_CROSSJIT_BROADCAST_SCALAR = 1,
-    NUMPY_CROSSJIT_BROADCAST_INNER = 2,
-    NUMPY_CROSSJIT_BROADCAST_OUTER = 3,
-    NUMPY_CROSSJIT_BROADCAST_MULTIPLE = 4,
-} NumpyCrossJitBroadcastRelation;
-
-typedef enum {
-    NUMPY_CROSSJIT_ACCESS_CONTIGUOUS = 1,
-    NUMPY_CROSSJIT_ACCESS_SCALAR = 2,
-    NUMPY_CROSSJIT_ACCESS_ZERO_STRIDE = 3,
-    NUMPY_CROSSJIT_ACCESS_FIXED_STRIDE = 4,
-    NUMPY_CROSSJIT_ACCESS_GENERAL_STRIDED = 5,
-} NumpyCrossJitProfileAccessKind;
-
-typedef struct {
-    uint8_t logical_input_slot;
-    uint8_t access_kind;
-    uint8_t broadcast_relation;
-    npy_intp inner_stride;
-    npy_intp outer_stride;
-} NumpyCrossJitOperandDescriptor;
-
-typedef struct {
-    uint8_t access_kind;
-    npy_intp inner_stride;
-    npy_intp outer_stride;
-} NumpyCrossJitOutputDescriptor;
-
-typedef struct {
-    uint8_t version;
-    uint8_t iteration_rank_class;
-    uint8_t outer_shape_class;
-    uint8_t operand_count;
-    uint64_t outer_count;
-    uint64_t inner_extent;
-    NumpyCrossJitOperandDescriptor operands[NUMPY_CROSSJIT_MAX_INPUTS];
-    NumpyCrossJitOutputDescriptor output;
-} NumpyCrossJitIterationDescriptor;
-
-/* Provider semantic projection binds to Generator primitive opcodes. */
 typedef CjPrimitiveOpcode NumpyCrossJitKernelOp;
 #define NUMPY_CROSSJIT_KERNEL_ADD CJ_OP_ADD
 #define NUMPY_CROSSJIT_KERNEL_SUBTRACT CJ_OP_SUBTRACT
@@ -78,56 +18,76 @@ typedef CjPrimitiveOpcode NumpyCrossJitKernelOp;
 #define NUMPY_CROSSJIT_KERNEL_MAXIMUM CJ_OP_MAXIMUM
 typedef CjKernelNode NumpyCrossJitKernelNode;
 
-#define NUMPY_CROSSJIT_MAX_FAST_INPUTS NUMPY_CROSSJIT_MAX_INPUTS
+/* Unified N-D row iteration driver shared by Tier-A SIMD, Tier-B LLVM ORC,
+ * strided store fusion, and builtin ufunc stage loops. */
+typedef int (*CjNdRowFn)(
+    const void *const *row_inputs, const npy_intp *inner_strides,
+    char *dst_row, npy_intp out_inner_stride, npy_intp inner_size, void *ctx);
 
-typedef void (*NumpyCrossJitDoubleKernelEntry)(
-    const void *const *inputs, double *restrict output, size_t size);
-typedef void (*NumpyCrossJitDoubleOuterInnerKernelEntry)(
-    const void *const *inputs, const ptrdiff_t *outer_strides,
-    double *restrict output, size_t outer_count, size_t inner_extent);
-typedef void (*NumpyCrossJitDoubleAffineKernelEntry)(
-    const void *const *inputs, const ptrdiff_t *inner_strides,
-    const ptrdiff_t *outer_strides, double *restrict output,
-    size_t outer_count, size_t inner_extent);
-
-/* A prepare-time-selected straight-line loop and its compact operand roles. */
-typedef struct {
-    NumpyCrossJitDoubleKernelEntry entry;
-    NumpyCrossJitDoubleOuterInnerKernelEntry outer_inner_entry;
-    NumpyCrossJitDoubleAffineKernelEntry affine_entry;
-    uint8_t input_slots[NUMPY_CROSSJIT_MAX_FAST_INPUTS];
-    uint8_t input_count;
-    uint8_t scalar_classes_required;
-} NumpyCrossJitFixedPlan;
-
-typedef enum {
-    NUMPY_CROSSJIT_POLICY_ORIGINAL = 0,
-    NUMPY_CROSSJIT_POLICY_GENERATED = 1,
-    NUMPY_CROSSJIT_POLICY_GENERIC = 2,
-} NumpyCrossJitPolicyDecision;
-
-NumpyCrossJitPolicyDecision numpy_crossjit_generated_registry_lookup(
-    const NumpyCrossJitKernelNode *nodes, uint8_t node_count,
-    uint8_t input_count, uint16_t scalar_mask, uint8_t output_slot,
-    uint64_t element_count, NumpyCrossJitFixedPlan *plan);
-
-NumpyCrossJitPolicyDecision numpy_crossjit_profiled_iteration_registry_lookup(
-    const NumpyCrossJitKernelNode *nodes, uint8_t node_count,
-    uint8_t input_count, const NumpyCrossJitIterationDescriptor *descriptor,
-    uint8_t output_slot, uint64_t element_count, uint64_t scalar_class_mask,
-    int force_generated,
-    NumpyCrossJitFixedPlan *plan);
-
-/* Executes a validated two-to-twelve-node DAG over one strided iteration domain.
- * Returns zero without publishing partial output when the program is invalid. */
-int numpy_crossjit_kernel_strided(
-    const NumpyCrossJitKernelNode *nodes, uint8_t node_count,
-    uint8_t input_count, uint16_t scalar_mask, uint8_t output_slot, int typenum,
-    const void *const *inputs,
+static inline int
+cj_nd_iterate_rows(
+    uint8_t input_count, const void *const *inputs,
     const npy_intp input_strides[][NPY_MAXDIMS], uint8_t ndim,
-    const npy_intp *dimensions, void *output, npy_intp size);
+    const npy_intp *dimensions, char *out, const npy_intp *out_strides,
+    npy_intp size, CjNdRowFn fn, void *ctx)
+{
+    if (size == 0) {
+        return 1;
+    }
+    if (ndim == 0) {
+        npy_intp zero_strides[NUMPY_CROSSJIT_MAX_INPUTS] = {0};
+        return fn(inputs, zero_strides, out, 0, 1, ctx);
+    }
+    if (ndim == 1) {
+        npy_intp inner_strides[NUMPY_CROSSJIT_MAX_INPUTS];
+        for (uint8_t in = 0; in < input_count; in++) {
+            inner_strides[in] = input_strides[in][0];
+        }
+        return fn(inputs, inner_strides, out, out_strides[0], size, ctx);
+    }
+    int inner_axis = (int)ndim - 1;
+    npy_intp inner_size = dimensions[inner_axis];
+    if (inner_size == 0) {
+        return 1;
+    }
+    npy_intp outer_size = size / inner_size;
+    npy_intp inner_strides[NUMPY_CROSSJIT_MAX_INPUTS];
+    npy_intp offsets[NUMPY_CROSSJIT_MAX_INPUTS] = {0};
+    npy_intp dst_offset = 0;
+    npy_intp coords[NPY_MAXDIMS] = {0};
+    const void *row_inputs[NUMPY_CROSSJIT_MAX_INPUTS];
+    for (uint8_t in = 0; in < input_count; in++) {
+        inner_strides[in] = input_strides[in][inner_axis];
+    }
+    npy_intp out_inner_stride = out_strides[inner_axis];
+    for (npy_intp outer = 0; outer < outer_size; outer++) {
+        for (uint8_t in = 0; in < input_count; in++) {
+            row_inputs[in] = (const char *)inputs[in] + offsets[in];
+        }
+        if (!fn(row_inputs, inner_strides, out + dst_offset,
+                out_inner_stride, inner_size, ctx)) {
+            return 0;
+        }
+        for (int axis = inner_axis - 1; axis >= 0; axis--) {
+            coords[axis]++;
+            dst_offset += out_strides[axis];
+            for (uint8_t in = 0; in < input_count; in++) {
+                offsets[in] += input_strides[in][axis];
+            }
+            if (coords[axis] < dimensions[axis]) {
+                break;
+            }
+            coords[axis] = 0;
+            dst_offset -= dimensions[axis] * out_strides[axis];
+            for (uint8_t in = 0; in < input_count; in++) {
+                offsets[in] -= dimensions[axis] * input_strides[in][axis];
+            }
+        }
+    }
+    return 1;
+}
 
-/* CrossJIT v4 explicit SIMD block-vectorized DAG executor (NEON / AVX2). */
+/* CrossJIT v4 Tier-A explicit SIMD block-vectorized DAG executor (NEON / AVX2). */
 int numpy_crossjit_kernel_simd(
     const NumpyCrossJitKernelNode *nodes, uint8_t node_count,
     uint8_t input_count, uint16_t scalar_mask, uint8_t output_slot, int typenum,
@@ -135,7 +95,7 @@ int numpy_crossjit_kernel_simd(
     const npy_intp input_strides[][NPY_MAXDIMS], uint8_t ndim,
     const npy_intp *dimensions, void *output, npy_intp size);
 
-/* CrossJIT v4 strided-output explicit SIMD DAG executor for STORE_SUBSCR fusion. */
+/* CrossJIT v4 Tier-A strided-output SIMD DAG executor for STORE_SUBSCR fusion. */
 int numpy_crossjit_kernel_simd_strided_out(
     const NumpyCrossJitKernelNode *nodes, uint8_t node_count,
     uint8_t input_count, uint16_t scalar_mask, uint8_t output_slot, int typenum,
@@ -144,4 +104,4 @@ int numpy_crossjit_kernel_simd_strided_out(
     const npy_intp *dimensions, void *output,
     const npy_intp *out_strides, npy_intp size);
 
-#endif
+#endif /* NUMPY_CORE_SRC_UMATH_JIT_KERNEL_H */

@@ -186,13 +186,19 @@ numpy_crossjit_stage_shape(NumpyCrossJitOp op,
 static PyJitPrepareDecision
 numpy_crossjit_build_stages(const PyJitRegionView *region, struct PyJitExecPlan *plan)
 {
-    struct PyJitGuardPlan *guards=&plan->guards;
-    guards->input_count=PyJit_RegionGetInputCount(region);
-    guards->staged=1;
-    guards->iteration_class=NUMPY_CROSSJIT_GENERAL_STRIDED;
-    plan->stage_count=plan->node_count=PyJit_RegionGetNodeCount(region);
-    if (!guards->input_count || guards->input_count>NUMPY_CROSSJIT_MAX_INPUTS ||
-            !plan->stage_count || plan->stage_count>NUMPY_CROSSJIT_MAX_NODES) return PYJIT_PREPARE_UNSUPPORTED_CONTRACT;
+    struct PyJitGuardPlan *guards = plan->guards;
+    guards->input_count = PyJit_RegionGetInputCount(region);
+    guards->staged = 1;
+    plan->stage_count = plan->node_count = PyJit_RegionGetNodeCount(region);
+    if (!guards->input_count || guards->input_count > NUMPY_CROSSJIT_MAX_INPUTS ||
+            !plan->stage_count || plan->stage_count > NUMPY_CROSSJIT_MAX_NODES) {
+        return PYJIT_PREPARE_UNSUPPORTED_CONTRACT;
+    }
+    plan->stages = PyMem_Calloc(plan->stage_count, sizeof(NumpyCrossJitStage));
+    if (plan->stages == NULL) {
+        PyErr_NoMemory();
+        return PYJIT_PREPARE_ERROR;
+    }
     NumpyCrossJitArrayFact values[NUMPY_CROSSJIT_MAX_SLOTS]={{0}};
     for (uint8_t i=0;i<plan->stage_count;i++) {
         const PyJitNodeRef *node=PyJit_RegionGetNode(region,i);
@@ -230,25 +236,22 @@ numpy_crossjit_build_stages(const PyJitRegionView *region, struct PyJitExecPlan 
         else if (object && (PyFloat_CheckExact(object) || PyLong_CheckExact(object) ||
                            Py_TYPE(object)==&PyDoubleArrType_Type || Py_TYPE(object)==&PyFloatArrType_Type || numpy_crossjit_int64_class(object))) {
             guards->scalar_mask|=1u<<i;
-            uint64_t cls=1;
-            if (numpy_crossjit_int64_class(object)) {guards->numpy_int_scalar_mask|=1u<<i;cls=numpy_crossjit_int64_class(object);}
+            if (numpy_crossjit_int64_class(object)) {
+                guards->numpy_int_scalar_mask|=1u<<i;
+                if (numpy_crossjit_int64_class(object)==2) guards->numpy_longlong_scalar_mask|=1u<<i;
+            }
             if (PyLong_CheckExact(object)) {
-                long long value=PyLong_AsLongLong(object);
+                (void)PyLong_AsLongLong(object);
                 if (PyErr_Occurred()) {PyErr_Clear();return PYJIT_PREPARE_UNSUPPORTED_CONTRACT;}
                 guards->int_scalar_mask|=1u<<i;
-                cls=value>=-INT64_C(1073741823) && value<=INT64_C(1073741823)?3:4;
             }
-            if (Py_TYPE(object)==&PyDoubleArrType_Type) {guards->double_scalar_mask|=1u<<i;cls=2;}
-            if (Py_TYPE(object)==&PyFloatArrType_Type) {guards->float_scalar_mask|=1u<<i;cls=6;}
-            guards->scalar_class_mask|=cls<<(4*i);
+            if (Py_TYPE(object)==&PyDoubleArrType_Type) guards->double_scalar_mask|=1u<<i;
+            if (Py_TYPE(object)==&PyFloatArrType_Type) guards->float_scalar_mask|=1u<<i;
         }
         else return PYJIT_PREPARE_UNSUPPORTED_CONTRACT;
     }
     /* A floating default cannot establish the promotion/publication contract
-     * for integer-only NumPy scalars (minimum/maximum preserve integer dtype).
-     * Keep scalar-only integer domains at a boundary until that contract is
-     * explicitly supported; an ndarray still establishes the existing
-     * homogeneous array/scalar contract. */
+     * for integer-only NumPy scalars (minimum/maximum preserve integer dtype). */
     if (dtype<0 && guards->scalar_mask && guards->scalar_mask==
             (guards->numpy_int_scalar_mask|guards->int_scalar_mask))
         return PYJIT_PREPARE_UNSUPPORTED_CONTRACT;
@@ -258,8 +261,8 @@ numpy_crossjit_build_stages(const PyJitRegionView *region, struct PyJitExecPlan 
     if (!floating && (guards->scalar_mask&~(guards->int_scalar_mask|guards->numpy_int_scalar_mask))) return PYJIT_PREPARE_UNSUPPORTED_CONTRACT;
     for (uint8_t i=0;i<guards->input_count;i++) {
         if (guards->numpy_int_scalar_mask&(1u<<i)) {
-            uint64_t cls=(guards->scalar_class_mask>>(4*i))&15;
-            if (dtype!=NPY_DOUBLE && dtype!=(cls==7?NPY_LONG:NPY_LONGLONG)) return PYJIT_PREPARE_UNSUPPORTED_CONTRACT;
+            int expected_int = (guards->numpy_longlong_scalar_mask & (1u<<i)) ? NPY_LONGLONG : NPY_LONG;
+            if (dtype!=NPY_DOUBLE && dtype!=expected_int) return PYJIT_PREPARE_UNSUPPORTED_CONTRACT;
         }
         if (guards->scalar_mask&(1u<<i)) {
             PyObject *object=PyJit_ValueGetObservedObject(PyJit_RegionGetInput(region,i)->value);
@@ -332,146 +335,72 @@ numpy_crossjit_build_stages(const PyJitRegionView *region, struct PyJitExecPlan 
             numpy_crossjit_select_native_loop(kernel,dtype,&stage->loop);
         if (op==NUMPY_CROSSJIT_ADD_OUTER) numpy_crossjit_select_native_loop(NUMPY_CROSSJIT_KERNEL_ADD,dtype,&stage->loop);
         if (integer_minmax && !stage->loop.entry) return PYJIT_PREPARE_UNSUPPORTED_CONTRACT;
-        /* Reuse an already admitted generated entry when this independent
-         * elementwise stage has its exact contiguous/scalar domain.  Admission
-         * of the enclosing mixed plan still requires a fresh measurement. */
-        if (dtype==NPY_DOUBLE && op!=NUMPY_CROSSJIT_MATMUL && op!=NUMPY_CROSSJIT_DOT && op!=NUMPY_CROSSJIT_DOT_PUBLIC && !numpy_crossjit_is_reduction(op) &&
-            op!=NUMPY_CROSSJIT_MINIMUM && op!=NUMPY_CROSSJIT_MAXIMUM &&
-            op!=NUMPY_CROSSJIT_ADD_OUTER && op!=NUMPY_CROSSJIT_ADD_REDUCE &&
-            op!=NUMPY_CROSSJIT_MAXIMUM_REDUCE && op!=NUMPY_CROSSJIT_SQRT &&
-            op!=NUMPY_CROSSJIT_EXP && op!=NUMPY_CROSSJIT_TANH) {
-            uint16_t scalars=0;
-            int compatible=1;
-            for (int role=0;role<2;role++) {
-                const NumpyCrossJitArrayFact *f=&values[role?right:left];
-                if (!f->ndim) scalars|=1u<<role;
-                else if (!f->c_contiguous || f->ndim!=stage->domain.ndim ||
-                    memcmp(f->dimensions,stage->domain.dimensions,f->ndim*sizeof(npy_intp))) compatible=0;
-            }
-            if (compatible) {
-                NumpyCrossJitKernelNode single={kernel,0,1,2};
-                if (numpy_crossjit_generated_registry_lookup(&single,1,2,scalars,2,
-                        numpy_crossjit_domain_elements(&stage->domain),&stage->fixed)!=NUMPY_CROSSJIT_POLICY_GENERATED)
-                    memset(&stage->fixed,0,sizeof(stage->fixed));
-            }
+    }
+    /* Compute exact last-use release masks and final-stage buffer reuse. */
+    plan->output_slot = guards->input_count + plan->stage_count - 1;
+    guards->domain = values[plan->output_slot];
+    uint8_t last_use[NUMPY_CROSSJIT_MAX_SLOTS];
+    memset(last_use, 0xFF, sizeof(last_use));
+    for (uint8_t i = 0; i < plan->stage_count; i++) {
+        NumpyCrossJitStage *st = &plan->stages[i];
+        int is_unary = (st->unary_entry != NULL ||
+                        numpy_crossjit_is_reduction(st->semantic_op) ||
+                        st->semantic_op == NUMPY_CROSSJIT_NEGATIVE);
+        last_use[st->left] = i;
+        if (!is_unary) {
+            last_use[st->right] = i;
         }
     }
-    /* Project validated domain facts and opaque numerical capability bindings.
-     * Generator owns dependency order, liveness, release and storage selection.
-     * This bridge currently authorizes overlap only at the existing final
-     * ndarray handoff, preserving the measured backend contract and key. */
-    CjExecutionDescription description={0};
-    description.input_count=guards->input_count;
-    description.value_count=guards->input_count+plan->stage_count;
-    description.stage_count=description.capability_count=plan->stage_count;
-    description.output_value=description.value_count-1;
-    for (uint8_t slot=0;slot<description.value_count;slot++) {
-        description.values[slot].kind=slot<guards->input_count?CJ_INPUT_VALUE:
-            slot==description.output_value?CJ_OUTPUT_VALUE:CJ_TEMPORARY_VALUE;
-        /* No reuse is authorized until exact domain compatibility below. */
-        description.values[slot].storage_class=slot;
-    }
-    for (uint8_t i=0;i<plan->stage_count;i++) {
-        NumpyCrossJitStage *stage=&plan->stages[i];
-        CjStageDescriptor *d=&description.stages[i];
-        d->kind=(stage->fixed.entry || (!stage->loop.entry && !stage->unary_entry &&
-            !numpy_crossjit_is_reduction(stage->semantic_op) &&
-            stage->semantic_op!=NUMPY_CROSSJIT_MATMUL &&
-            stage->semantic_op!=NUMPY_CROSSJIT_DOT &&
-            stage->semantic_op!=NUMPY_CROSSJIT_DOT_PUBLIC))?CJ_GENERATED_STAGE:CJ_BACKEND_STAGE;
-        d->capability=i;
-        d->after=i?(UINT32_C(1)<<(i-1)):0; /* preserve original FPE barriers */
-        d->input_count=(stage->unary_entry ||
-            numpy_crossjit_is_reduction(stage->semantic_op) ||
-            stage->semantic_op==NUMPY_CROSSJIT_NEGATIVE)?1:2;
-        d->inputs[0]=stage->left;d->inputs[1]=stage->right;d->output=stage->output;
-        description.capabilities[i]=(CjBackendCapability){i,d->input_count,0};
-    }
-    if (plan->stage_count>=2) {
-        uint8_t i=plan->stage_count-1;
-        NumpyCrossJitStage *last=&plan->stages[i];
-        NumpyCrossJitStage *previous=&plan->stages[i-1];
-        /* Typed loops permit private exact overlap. Domain semantics remain
-         * here; last-use and operand eligibility are decided by Generator. */
-        int compatible=(last->unary_entry || last->loop.entry) && !last->scalar_result &&
-            previous->domain.typenum==last->domain.typenum &&
-            previous->domain.ndim==last->domain.ndim &&
-            memcmp(previous->domain.dimensions,last->domain.dimensions,
-                last->domain.ndim*sizeof(npy_intp))==0 &&
-            memcmp(previous->domain.strides,last->domain.strides,
-                last->domain.ndim*sizeof(npy_intp))==0;
-        if (compatible) {
-            description.stages[i].reuse_candidates=UINT32_C(1)<<previous->output;
-            description.capabilities[i].overlap_inputs=3;
-            description.values[last->output].storage_class=previous->output;
+    for (uint8_t i = 0; i + 1 < plan->stage_count; i++) {
+        uint8_t slot = plan->stages[i].output;
+        uint8_t lu = last_use[slot];
+        if (lu < plan->stage_count) {
+            plan->stage_release_mask[lu] |= (UINT32_C(1) << slot);
+        }
+        else {
+            plan->stage_release_mask[i] |= (UINT32_C(1) << slot);
         }
     }
-    if (!cj_synthesize_plan(&description,&plan->execution))
-        return PYJIT_PREPARE_UNSUPPORTED_CONTRACT;
-    plan->output_slot=plan->execution.output_value;
-    guards->domain=values[plan->output_slot];
-    guards->guard_scalar_classes=1;
-    plan->reuse_final_loop=plan->execution.reuse_source[plan->output_slot]!=CJ_NONE;
-    if (plan->reuse_final_loop) {
-        NumpyCrossJitStage *last=&plan->stages[plan->stage_count-1];
-        memset(&last->fixed,0,sizeof(last->fixed));
-        plan->execution.stages[plan->stage_count-1].kind=CJ_BACKEND_STAGE;
-    }
-    if (!numpy_crossjit_native_key(plan)) return PYJIT_PREPARE_UNSUPPORTED_CONTRACT;
-    plan->native_key[0]='S'; /* signature opcodes are semantic, not elementwise kernel opcodes */
-    size_t key_used=strlen(plan->native_key);
-    if (plan->reuse_final_loop && !numpy_crossjit_key_append(plan->native_key,
-            sizeof(plan->native_key),&key_used,"|u:%u:%u:2",plan->stage_count-1,plan->stage_count-2))
-        return PYJIT_PREPARE_UNSUPPORTED_CONTRACT;
-    for (uint8_t i=0;i<plan->stage_count;i++) {
-        NumpyCrossJitStage *stage=&plan->stages[i];
-        if (!numpy_crossjit_key_append(plan->native_key,sizeof(plan->native_key),&key_used,
-                "|v:%u:%d:%u:%u:",i,stage->domain.typenum,stage->scalar_result,stage->domain.ndim))
-            return PYJIT_PREPARE_UNSUPPORTED_CONTRACT;
-        for (uint8_t axis=0;axis<stage->domain.ndim;axis++) {
-            if (!numpy_crossjit_key_append(plan->native_key,sizeof(plan->native_key),&key_used,
-                    "%lld,%lld;",(long long)stage->domain.dimensions[axis],(long long)stage->domain.strides[axis]))
-                return PYJIT_PREPARE_UNSUPPORTED_CONTRACT;
-        }
-        if (plan->stages[i].loop.entry && !plan->stages[i].fixed.entry && !numpy_crossjit_key_append(plan->native_key,
-                sizeof(plan->native_key),&key_used,"|l:%u:1",i)) return PYJIT_PREPARE_UNSUPPORTED_CONTRACT;
-        if (plan->stages[i].fixed.entry && !numpy_crossjit_key_append(plan->native_key,
-                sizeof(plan->native_key),&key_used,"|g:%u:1",i)) return PYJIT_PREPARE_UNSUPPORTED_CONTRACT;
-    }
-    if (!numpy_crossjit_call_key(region,plan)) return PYJIT_PREPARE_UNSUPPORTED_CONTRACT;
-    if (!numpy_crossjit_native_observe(plan->native_key,"prepare")) return PYJIT_PREPARE_UNSUPPORTED_CONTRACT;
-    if (!numpy_crossjit_audit_execution(plan->native_key,&description,&plan->execution))
-        return PYJIT_PREPARE_UNSUPPORTED_CONTRACT;
-    const char *calibration=Py_GETENV("NPY_CROSSJIT_NATIVE_CALIBRATION");
-    int v4_stage_admit = 0;
-    if (numpy_crossjit_v4_vectorize_enabled()) {
-        PyJitRegionContext rctx = { .struct_size = sizeof(PyJitRegionContext) };
-        int has_rctx = (PyJit_RegionGetContext(region, &rctx) == 0);
-        if (plan->stage_count >= 2) {
-            /* Multi-stage fusion eliminates (stage_count - 1) intermediate
-             * allocations and memory round-trips: analytically profitable. */
-            uint64_t elems = numpy_crossjit_domain_elements(&plan->stages[plan->stage_count - 1].domain);
-            if (elems >= 16 || (has_rctx && rctx.in_counted_loop)) {
-                v4_stage_admit = 1;
-            }
-        }
-        else if (plan->stage_count == 1) {
-            /* Single-stage without intermediate elimination or store fusion:
-             * only admit high-dispatch-ratio ops inside counted loops where
-             * Python call/ufunc dispatch overhead exceeds guard cost. */
-            uint64_t elems = numpy_crossjit_domain_elements(&plan->stages[0].domain);
-            uint8_t op = plan->stages[0].semantic_op;
-            if (has_rctx && rctx.in_counted_loop && elems >= 256 &&
-                op != NUMPY_CROSSJIT_DOT && op != NUMPY_CROSSJIT_DOT_PUBLIC &&
-                op != NUMPY_CROSSJIT_MATMUL) {
-                v4_stage_admit = 1;
-            }
+    plan->reuse_final_loop = 0;
+    if (plan->stage_count >= 2) {
+        uint8_t i = plan->stage_count - 1;
+        NumpyCrossJitStage *last = &plan->stages[i];
+        NumpyCrossJitStage *prev = &plan->stages[i - 1];
+        if ((last->unary_entry || last->loop.entry) && !last->scalar_result &&
+            last_use[prev->output] == i &&
+            prev->domain.typenum == last->domain.typenum &&
+            prev->domain.ndim == last->domain.ndim &&
+            memcmp(prev->domain.dimensions, last->domain.dimensions,
+                   last->domain.ndim * sizeof(npy_intp)) == 0 &&
+            memcmp(prev->domain.strides, last->domain.strides,
+                   last->domain.ndim * sizeof(npy_intp)) == 0) {
+            plan->reuse_final_loop = 1;
+            plan->stage_release_mask[i] &= ~(UINT32_C(1) << prev->output);
         }
     }
-    if (!v4_stage_admit && !numpy_crossjit_native_measured(plan->native_key) &&
-            !(calibration && strcmp(calibration,"1")==0)) return PYJIT_PREPARE_UNPROFITABLE;
-    plan->native_backend=2;
-    crossjit_stats.native_plans_built++;
+    /* Analytical v4 admission for multi-stage / counted-loop macro-op regions. */
+    PyJitRegionContext rctx = { .struct_size = sizeof(PyJitRegionContext) };
+    int has_rctx = (PyJit_RegionGetContext(region, &rctx) == 0);
+    int admit = 0;
+    if (plan->stage_count >= 2) {
+        uint64_t elems = numpy_crossjit_domain_elements(&plan->stages[plan->stage_count - 1].domain);
+        if (elems >= 16 || (has_rctx && rctx.in_counted_loop)) {
+            admit = 1;
+        }
+    }
+    else if (plan->stage_count == 1) {
+        uint64_t elems = numpy_crossjit_domain_elements(&plan->stages[0].domain);
+        uint8_t op = plan->stages[0].semantic_op;
+        if (has_rctx && rctx.in_counted_loop && elems >= 256 &&
+            op != NUMPY_CROSSJIT_DOT && op != NUMPY_CROSSJIT_DOT_PUBLIC &&
+            op != NUMPY_CROSSJIT_MATMUL) {
+            admit = 1;
+        }
+    }
+    if (!admit) {
+        return PYJIT_PREPARE_UNPROFITABLE;
+    }
+    crossjit_stats.stage_plans_built++;
     return PYJIT_PREPARE_ACCEPT;
 }
 
@@ -519,124 +448,152 @@ typedef struct {
     char barrier;
 } NumpyCrossJitStageContext;
 
-static CjExecStatus
-numpy_crossjit_invoke_stage(void *opaque, uint8_t i, uint16_t binding)
+static PyJitResult
+numpy_crossjit_invoke_stage(NumpyCrossJitStageContext *context, uint8_t i)
 {
-    NumpyCrossJitStageContext *context=opaque;
-    struct PyJitExecPlan *plan=context->plan;
-    char **data=context->data;
-    uint8_t *heap_owned=context->heap_owned;
-    const NumpyCrossJitArrayFact **values=context->values;
-    if (binding!=i) return CJ_EXEC_MISS;
-    NumpyCrossJitStage *stage=&plan->stages[i];
-    NumpyCrossJitArrayFact *fact=&stage->domain;
-    uint64_t count=numpy_crossjit_domain_elements(fact);
-    size_t width=numpy_crossjit_dtype_width(fact->typenum);
-    if (count>NPY_MAX_INTP/width) goto done;
-    if (plan->execution.reuse_source[stage->output]!=CJ_NONE) {
-        data[stage->output]=data[plan->execution.reuse_source[stage->output]];
+    struct PyJitExecPlan *plan = context->plan;
+    char **data = context->data;
+    uint8_t *heap_owned = context->heap_owned;
+    const NumpyCrossJitArrayFact **values = context->values;
+    NumpyCrossJitStage *stage = &plan->stages[i];
+    NumpyCrossJitArrayFact *fact = &stage->domain;
+    uint64_t count = numpy_crossjit_domain_elements(fact);
+    size_t width = numpy_crossjit_dtype_width(fact->typenum);
+    if (count > NPY_MAX_INTP / width) {
+        return PYJIT_RESULT_MISS;
     }
-    else if (plan->execution.output_storage[stage->output] && !stage->scalar_result) {
-        context->output=(PyArrayObject *)PyArray_SimpleNew(fact->ndim,fact->dimensions,fact->typenum);
-        if (!context->output) goto error;
-        data[stage->output]=PyArray_BYTES(context->output);
+    int is_final = (i + 1 == plan->stage_count);
+    int is_reused_prev = (plan->reuse_final_loop && i + 2 == plan->stage_count);
+    if (plan->reuse_final_loop && is_final) {
+        data[stage->output] = data[plan->stages[i - 1].output];
+    }
+    else if ((is_final || is_reused_prev) && !stage->scalar_result) {
+        context->output = (PyArrayObject *)PyArray_SimpleNew(
+            fact->ndim, fact->dimensions, fact->typenum);
+        if (!context->output) {
+            return PYJIT_RESULT_ERROR;
+        }
+        data[stage->output] = PyArray_BYTES(context->output);
         crossjit_stats.output_allocations++;
     }
     else if (stage->scalar_result) {
-        if (fact->typenum==NPY_FLOAT) data[stage->output]=(char *)&context->scalar_results[stage->output].f;
-        else if (fact->typenum==NPY_DOUBLE) data[stage->output]=(char *)&context->scalar_results[stage->output].d;
-        else if (fact->typenum==NPY_INT) data[stage->output]=(char *)&context->scalar_results[stage->output].i32;
-        else data[stage->output]=(char *)&context->scalar_results[stage->output].i64;
+        if (fact->typenum == NPY_FLOAT) data[stage->output] = (char *)&context->scalar_results[stage->output].f;
+        else if (fact->typenum == NPY_DOUBLE) data[stage->output] = (char *)&context->scalar_results[stage->output].d;
+        else if (fact->typenum == NPY_INT) data[stage->output] = (char *)&context->scalar_results[stage->output].i32;
+        else data[stage->output] = (char *)&context->scalar_results[stage->output].i64;
     }
     else {
-        data[stage->output]=PyMem_Malloc(count?count*width:width);
-        if (!data[stage->output]) {PyErr_NoMemory();goto error;}
-        heap_owned[stage->output]=1;
+        data[stage->output] = PyMem_Malloc(count ? count * width : width);
+        if (!data[stage->output]) {
+            PyErr_NoMemory();
+            return PYJIT_RESULT_ERROR;
+        }
+        heap_owned[stage->output] = 1;
         crossjit_stats.internal_allocations++;
-        crossjit_stats.internal_buffer_bytes+=count?count*width:width;
+        crossjit_stats.internal_buffer_bytes += count ? count * width : width;
     }
-    values[stage->output]=fact;
+    values[stage->output] = fact;
     if (numpy_crossjit_is_reduction(stage->semantic_op)) {
-        const NumpyCrossJitArrayFact *in=values[stage->left];
-        PyArrayObject *iv=(PyArrayObject *)PyArray_New(&PyArray_Type,in->ndim,in->dimensions,
-            in->typenum,in->strides,data[stage->left],0,NPY_ARRAY_ALIGNED,NULL);
-        if (!iv) goto error;
+        const NumpyCrossJitArrayFact *in = values[stage->left];
+        PyArrayObject *iv = (PyArrayObject *)PyArray_New(
+            &PyArray_Type, in->ndim, in->dimensions, in->typenum,
+            in->strides, data[stage->left], 0, NPY_ARRAY_ALIGNED, NULL);
+        if (!iv) return PYJIT_RESULT_ERROR;
         crossjit_stats.internal_object_allocations++;
-        PyArrayObject *ov=(PyArrayObject *)PyArray_New(&PyArray_Type,fact->ndim,fact->dimensions,
-            fact->typenum,fact->strides,data[stage->output],0,NPY_ARRAY_ALIGNED|NPY_ARRAY_WRITEABLE,NULL);
-        if (!ov) {Py_DECREF(iv);goto error;}
+        PyArrayObject *ov = (PyArrayObject *)PyArray_New(
+            &PyArray_Type, fact->ndim, fact->dimensions, fact->typenum,
+            fact->strides, data[stage->output], 0,
+            NPY_ARRAY_ALIGNED | NPY_ARRAY_WRITEABLE, NULL);
+        if (!ov) { Py_DECREF(iv); return PYJIT_RESULT_ERROR; }
         crossjit_stats.internal_object_allocations++;
-        PyUFuncObject *ufunc=(PyUFuncObject *)((stage->semantic_op==NUMPY_CROSSJIT_ADD_REDUCE || stage->semantic_op==NUMPY_CROSSJIT_SUM)?crossjit_state.add:crossjit_state.maximum);
-        PyArrayObject *reduced=numpy_crossjit_reduce_no_callbacks(ufunc,iv,ov,stage->axis_count,stage->axes,stage->keepdims);
-        Py_DECREF(iv);Py_DECREF(ov);
-        if (!reduced) goto error;
+        PyUFuncObject *ufunc = (PyUFuncObject *)(
+            (stage->semantic_op == NUMPY_CROSSJIT_ADD_REDUCE ||
+             stage->semantic_op == NUMPY_CROSSJIT_SUM) ?
+            crossjit_state.add : crossjit_state.maximum);
+        PyArrayObject *reduced = numpy_crossjit_reduce_no_callbacks(
+            ufunc, iv, ov, stage->axis_count, stage->axes, stage->keepdims);
+        Py_DECREF(iv);
+        Py_DECREF(ov);
+        if (!reduced) return PYJIT_RESULT_ERROR;
         Py_DECREF(reduced);
     }
     else if (stage->unary_entry) {
-        PyUFuncObject *ufunc=(PyUFuncObject *)(stage->semantic_op==NUMPY_CROSSJIT_SQRT?crossjit_state.sqrt:
-            stage->semantic_op==NUMPY_CROSSJIT_EXP?crossjit_state.exp:crossjit_state.tanh);
-        if (ufunc->functions[stage->unary_index]!=stage->unary_entry || ufunc->data[stage->unary_index]!=NULL) goto done;
-        const NumpyCrossJitArrayFact *in=values[stage->left];
-        char *args[2]={data[stage->left],data[stage->output]};
-        npy_intp dims[1]={count},steps[2]={in->ndim==0?0:in->ndim==1?in->strides[0]:(npy_intp)width,(npy_intp)width};
-        stage->unary_entry(args,dims,steps,NULL);
+        PyUFuncObject *ufunc = (PyUFuncObject *)(
+            stage->semantic_op == NUMPY_CROSSJIT_SQRT ? crossjit_state.sqrt :
+            stage->semantic_op == NUMPY_CROSSJIT_EXP ? crossjit_state.exp :
+            crossjit_state.tanh);
+        if (ufunc->functions[stage->unary_index] != stage->unary_entry ||
+            ufunc->data[stage->unary_index] != NULL) {
+            return PYJIT_RESULT_MISS;
+        }
+        const NumpyCrossJitArrayFact *in = values[stage->left];
+        char *args[2] = { data[stage->left], data[stage->output] };
+        npy_intp dims[1] = { count };
+        npy_intp steps[2] = {
+            in->ndim == 0 ? 0 : (in->ndim == 1 ? in->strides[0] : (npy_intp)width),
+            (npy_intp)width,
+        };
+        stage->unary_entry(args, dims, steps, NULL);
     }
-    else if (stage->semantic_op==NUMPY_CROSSJIT_MATMUL || stage->semantic_op==NUMPY_CROSSJIT_DOT || stage->semantic_op==NUMPY_CROSSJIT_DOT_PUBLIC) {
-        numpy_crossjit_stage_matmul(values[stage->left],values[stage->right],fact,
-            data[stage->left],data[stage->right],data[stage->output]);
-        if (PyErr_Occurred()) goto error;
+    else if (stage->semantic_op == NUMPY_CROSSJIT_MATMUL ||
+             stage->semantic_op == NUMPY_CROSSJIT_DOT ||
+             stage->semantic_op == NUMPY_CROSSJIT_DOT_PUBLIC) {
+        numpy_crossjit_stage_matmul(values[stage->left], values[stage->right], fact,
+            data[stage->left], data[stage->right], data[stage->output]);
+        if (PyErr_Occurred()) return PYJIT_RESULT_ERROR;
     }
     else {
-        NumpyCrossJitKernelNode node={0,0,1,2};
-        if (stage->semantic_op==NUMPY_CROSSJIT_ADD_OUTER) node.op=NUMPY_CROSSJIT_KERNEL_ADD;
-        else if (stage->semantic_op==NUMPY_CROSSJIT_MINIMUM) node.op=NUMPY_CROSSJIT_KERNEL_MINIMUM;
-        else if (stage->semantic_op==NUMPY_CROSSJIT_MAXIMUM) node.op=NUMPY_CROSSJIT_KERNEL_MAXIMUM;
-        else if (!numpy_crossjit_kernel_op(stage->semantic_op+1,fact->typenum,&node.op)) goto done;
-        const void *args[2]={data[stage->left],data[stage->right]};
-        npy_intp strides[NUMPY_CROSSJIT_MAX_INPUTS][NPY_MAXDIMS]={{0}};
-        for (int role=0;role<2;role++) {
-            const NumpyCrossJitArrayFact *in=values[role?stage->right:stage->left];
-            if (stage->semantic_op==NUMPY_CROSSJIT_ADD_OUTER) {
-                int start=role?values[stage->left]->ndim:0;
-                memcpy(strides[role]+start,in->strides,in->ndim*sizeof(npy_intp));
+        NumpyCrossJitKernelNode node = { 0, 0, 1, 2 };
+        if (stage->semantic_op == NUMPY_CROSSJIT_ADD_OUTER) node.op = NUMPY_CROSSJIT_KERNEL_ADD;
+        else if (stage->semantic_op == NUMPY_CROSSJIT_MINIMUM) node.op = NUMPY_CROSSJIT_KERNEL_MINIMUM;
+        else if (stage->semantic_op == NUMPY_CROSSJIT_MAXIMUM) node.op = NUMPY_CROSSJIT_KERNEL_MAXIMUM;
+        else if (!numpy_crossjit_kernel_op(stage->semantic_op + 1, fact->typenum, &node.op)) {
+            return PYJIT_RESULT_MISS;
+        }
+        const void *args[2] = { data[stage->left], data[stage->right] };
+        npy_intp strides[NUMPY_CROSSJIT_MAX_INPUTS][NPY_MAXDIMS] = {{0}};
+        for (int role = 0; role < 2; role++) {
+            const NumpyCrossJitArrayFact *in = values[role ? stage->right : stage->left];
+            if (stage->semantic_op == NUMPY_CROSSJIT_ADD_OUTER) {
+                int start = role ? values[stage->left]->ndim : 0;
+                memcpy(strides[role] + start, in->strides, in->ndim * sizeof(npy_intp));
             }
             else {
-                int lead=fact->ndim-in->ndim;
-                for (int axis=0;axis<in->ndim;axis++) {
-                    strides[role][lead+axis]=in->dimensions[axis]==1?0:in->strides[axis];
+                int lead = fact->ndim - in->ndim;
+                for (int axis = 0; axis < in->ndim; axis++) {
+                    strides[role][lead + axis] = in->dimensions[axis] == 1 ? 0 : in->strides[axis];
                 }
             }
         }
-        if (stage->fixed.entry) {
-            const void *packed[NUMPY_CROSSJIT_MAX_INPUTS];
-            for (uint8_t j=0;j<stage->fixed.input_count;j++) packed[j]=args[stage->fixed.input_slots[j]];
-            stage->fixed.entry(packed,(double *)data[stage->output],count);
+        if (stage->loop.entry) {
+            if (!numpy_crossjit_native_loop(&stage->loop, &node, args, strides,
+                    fact->ndim, fact->dimensions, data[stage->output], count, width)) {
+                return PYJIT_RESULT_MISS;
+            }
         }
-        else if (stage->loop.entry) {
-            if (!numpy_crossjit_native_loop(&stage->loop,&node,args,strides,fact->ndim,fact->dimensions,
-                    data[stage->output],count,width)) goto done;
+        else if (!numpy_crossjit_kernel_simd(&node, 1, 2, 0, 2, fact->typenum, args,
+                strides, fact->ndim, fact->dimensions, data[stage->output], count)) {
+            return PYJIT_RESULT_MISS;
         }
-        else if (!numpy_crossjit_kernel_simd(&node,1,2,0,2,fact->typenum,args,
-                strides,fact->ndim,fact->dimensions,data[stage->output],count)) goto done;
     }
     /* FPE is checked per original operation; original execution reports once. */
-    if (npy_get_floatstatus_barrier(&context->barrier)) goto done;
-    return CJ_EXEC_OK;
-error:
-    return CJ_EXEC_ERROR;
-done:
-    return CJ_EXEC_MISS;
+    if (npy_get_floatstatus_barrier(&context->barrier)) {
+        return PYJIT_RESULT_MISS;
+    }
+    return PYJIT_RESULT_HIT;
 }
 
 static void
-numpy_crossjit_release_stage_values(void *opaque, uint32_t mask)
+numpy_crossjit_release_stage_values(NumpyCrossJitStageContext *context, uint32_t mask)
 {
-    NumpyCrossJitStageContext *context=opaque;
     while (mask) {
-        uint8_t slot=(uint8_t)__builtin_ctz(mask);
-        mask &= mask-1;
-        if (context->heap_owned[slot]) PyMem_Free(context->data[slot]);
-        context->heap_owned[slot]=0;context->data[slot]=NULL;
+        uint8_t slot = (uint8_t)__builtin_ctz(mask);
+        mask &= mask - 1;
+        if (context->heap_owned[slot]) {
+            PyMem_Free(context->data[slot]);
+            context->heap_owned[slot] = 0;
+            context->data[slot] = NULL;
+        }
     }
 }
 
@@ -644,65 +601,72 @@ static PyJitResult
 numpy_crossjit_execute_stages(struct PyJitExecPlan *plan, PyObject *const *inputs,
                               PyObject **result, uint64_t started)
 {
-    NumpyCrossJitStageContext context={0};
-    context.plan=plan;
-    char **data=context.data;
-    uint8_t *heap_owned=context.heap_owned;
+    const struct PyJitGuardPlan *guards = plan->guards;
+    NumpyCrossJitStageContext context = {0};
+    context.plan = plan;
+    char **data = context.data;
+    uint8_t *heap_owned = context.heap_owned;
     double scalars[NUMPY_CROSSJIT_MAX_INPUTS];
     float float_scalars[NUMPY_CROSSJIT_MAX_INPUTS];
     npy_int64 int_scalars[NUMPY_CROSSJIT_MAX_INPUTS];
     npy_int32 int32_scalars[NUMPY_CROSSJIT_MAX_INPUTS];
-    const NumpyCrossJitArrayFact **values=context.values;
-    PyJitResult status=PYJIT_RESULT_MISS;
+    const NumpyCrossJitArrayFact **values = context.values;
+    PyJitResult status = PYJIT_RESULT_MISS;
     npy_clear_floatstatus_barrier(&context.barrier);
-    for (uint8_t i=0;i<plan->guards.input_count;i++) {
-        values[i]=&plan->guards.inputs[i];
-        if (plan->guards.constant_mask&(1u<<i)) continue;
-        if (plan->guards.scalar_mask&(1u<<i)) {
-            if (plan->guards.domain.typenum!=NPY_FLOAT && plan->guards.domain.typenum!=NPY_DOUBLE) {
-                npy_int64 v=plan->guards.numpy_int_scalar_mask&(1u<<i)?numpy_crossjit_int64_value(inputs[i]):PyLong_AsLongLong(inputs[i]);
+    for (uint8_t i = 0; i < guards->input_count; i++) {
+        values[i] = &guards->inputs[i];
+        if (guards->constant_mask & (1u << i)) continue;
+        if (guards->scalar_mask & (1u << i)) {
+            if (guards->domain.typenum != NPY_FLOAT && guards->domain.typenum != NPY_DOUBLE) {
+                npy_int64 v = (guards->numpy_int_scalar_mask & (1u << i)) ?
+                    numpy_crossjit_int64_value(inputs[i]) : PyLong_AsLongLong(inputs[i]);
                 if (PyErr_Occurred()) goto error;
-                if (values[i]->typenum==NPY_INT) {int32_scalars[i]=v;data[i]=(char *)&int32_scalars[i];}
-                else {int_scalars[i]=v;data[i]=(char *)&int_scalars[i];}
+                if (values[i]->typenum == NPY_INT) { int32_scalars[i] = (npy_int32)v; data[i] = (char *)&int32_scalars[i]; }
+                else { int_scalars[i] = v; data[i] = (char *)&int_scalars[i]; }
                 continue;
             }
-            double v=plan->guards.numpy_int_scalar_mask&(1u<<i)?(double)numpy_crossjit_int64_value(inputs[i]):plan->guards.int_scalar_mask&(1u<<i)?PyLong_AsDouble(inputs[i]):
-                (plan->guards.float_scalar_mask&(1u<<i)?PyArrayScalar_VAL(inputs[i],Float):PyFloat_AS_DOUBLE(inputs[i]));
-            if (values[i]->typenum==NPY_FLOAT) {float_scalars[i]=(float)v;data[i]=(char *)&float_scalars[i];}
-            else {scalars[i]=v;data[i]=(char *)&scalars[i];}
+            double v = (guards->numpy_int_scalar_mask & (1u << i)) ?
+                (double)numpy_crossjit_int64_value(inputs[i]) :
+                (guards->int_scalar_mask & (1u << i)) ?
+                PyLong_AsDouble(inputs[i]) :
+                ((guards->float_scalar_mask & (1u << i)) ?
+                 (double)PyArrayScalar_VAL(inputs[i], Float) :
+                 PyFloat_AS_DOUBLE(inputs[i]));
+            if (values[i]->typenum == NPY_FLOAT) { float_scalars[i] = (float)v; data[i] = (char *)&float_scalars[i]; }
+            else { scalars[i] = v; data[i] = (char *)&scalars[i]; }
         }
-        else data[i]=PyArray_BYTES((PyArrayObject *)inputs[i]);
+        else {
+            data[i] = PyArray_BYTES((PyArrayObject *)inputs[i]);
+        }
     }
-    const CjExecutionBridge bridge={numpy_crossjit_invoke_stage,
-        numpy_crossjit_invoke_stage,numpy_crossjit_release_stage_values};
-    CjExecStatus executed=cj_execute_plan(&plan->execution,&bridge,&context);
-    if (executed==CJ_EXEC_ERROR) goto error;
-    if (executed!=CJ_EXEC_OK) goto done;
-    if (plan->stages[plan->stage_count-1].scalar_result) {
-        PyArray_Descr *descr=PyArray_DescrFromType(plan->guards.domain.typenum);
+    for (uint8_t i = 0; i < plan->stage_count; i++) {
+        PyJitResult st = numpy_crossjit_invoke_stage(&context, i);
+        numpy_crossjit_release_stage_values(&context, plan->stage_release_mask[i]);
+        if (st == PYJIT_RESULT_ERROR) goto error;
+        if (st != PYJIT_RESULT_HIT) goto done;
+    }
+    if (plan->stages[plan->stage_count - 1].scalar_result) {
+        PyArray_Descr *descr = PyArray_DescrFromType(guards->domain.typenum);
         if (!descr) goto error;
-        *result=PyArray_Scalar(data[plan->output_slot],descr,NULL);
+        *result = PyArray_Scalar(data[plan->output_slot], descr, NULL);
         Py_DECREF(descr);
         if (!*result) goto error;
         crossjit_stats.output_allocations++;
     }
-    else {*result=(PyObject *)context.output;context.output=NULL;}
-    int mixed=0;
-    for (uint8_t i=0;i<plan->stage_count;i++) mixed|=plan->stages[i].fixed.entry!=NULL;
-    if (mixed) crossjit_stats.mixed_exec_hit++;
-    else crossjit_stats.native_exec_hit++;
-    if (!numpy_crossjit_native_observe(plan->native_key,"execute")) {
-        Py_CLEAR(*result);goto error;
+    else {
+        *result = (PyObject *)context.output;
+        context.output = NULL;
     }
-    status=PYJIT_RESULT_HIT;
+    crossjit_stats.stage_exec_hit++;
+    status = PYJIT_RESULT_HIT;
     goto done;
 error:
-    status=PYJIT_RESULT_ERROR;
+    status = PYJIT_RESULT_ERROR;
 done:
-    for (uint8_t i=0;i<plan->stage_count;i++) {
-        NumpyCrossJitStage *stage=&plan->stages[i];
+    for (uint8_t i = 0; i < plan->stage_count; i++) {
+        NumpyCrossJitStage *stage = &plan->stages[i];
         if (heap_owned[stage->output]) PyMem_Free(data[stage->output]);
     }
     Py_XDECREF(context.output);
-    return numpy_crossjit_record_exec(status,started,0,0);
+    return numpy_crossjit_record_exec(status, started, 0, 0);
 }
