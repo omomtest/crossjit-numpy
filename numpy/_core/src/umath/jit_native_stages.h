@@ -440,6 +440,209 @@ numpy_crossjit_stage_matmul(const NumpyCrossJitArrayFact *left,
     }
 }
 
+/* Opt 2: Zero-allocation direct reduction for sum/max (eliminates 2x PyArray_New
+ * + NpyIter overhead per stage call in conv2d_bias, lenet, resnet, softmax). */
+static int
+numpy_crossjit_fast_reduce(
+    const NumpyCrossJitArrayFact *in, const char *in_ptr,
+    const NumpyCrossJitArrayFact *out, char *out_ptr,
+    uint8_t axis_count, const int *axes, uint8_t keepdims, int is_sum)
+{
+    int typenum = in->typenum;
+    if (typenum != NPY_DOUBLE && typenum != NPY_FLOAT) {
+        return 0;
+    }
+    int ndim = in->ndim;
+    if (ndim == 0) {
+        return 0;
+    }
+    npy_bool reduced[NPY_MAXDIMS] = {0};
+    for (uint8_t a = 0; a < axis_count; a++) {
+        reduced[axes[a]] = 1;
+    }
+    npy_intp out_st_for_in[NPY_MAXDIMS] = {0};
+    int out_ax = 0;
+    for (int d = 0; d < ndim; d++) {
+        if (!reduced[d]) {
+            out_st_for_in[d] = out->strides[out_ax++];
+        }
+        else if (keepdims) {
+            out_st_for_in[d] = 0;
+            out_ax++;
+        }
+    }
+    npy_intp total_in = 1;
+    for (int d = 0; d < ndim; d++) {
+        if (in->dimensions[d] == 0) return 0;
+        total_in *= in->dimensions[d];
+    }
+    /* Fast path A: full contiguous reduction -> scalar. */
+    if (axis_count == (uint8_t)ndim && in->c_contiguous) {
+        if (typenum == NPY_DOUBLE) {
+            const double *p = (const double *)in_ptr;
+            if (is_sum) {
+                double acc = 0.0;
+                for (npy_intp k = 0; k < total_in; k++) acc += p[k];
+                *(double *)out_ptr = acc;
+            }
+            else {
+                double m = p[0];
+                for (npy_intp k = 1; k < total_in; k++) {
+                    double v = p[k];
+                    if (v > m || npy_isnan(v)) {
+                        if (!npy_isnan(m)) m = v;
+                    }
+                }
+                *(double *)out_ptr = m;
+            }
+        }
+        else {
+            const float *p = (const float *)in_ptr;
+            if (is_sum) {
+                float acc = 0.0f;
+                for (npy_intp k = 0; k < total_in; k++) acc += p[k];
+                *(float *)out_ptr = acc;
+            }
+            else {
+                float m = p[0];
+                for (npy_intp k = 1; k < total_in; k++) {
+                    float v = p[k];
+                    if (v > m || npy_isnan(v)) {
+                        if (!npy_isnan(m)) m = v;
+                    }
+                }
+                *(float *)out_ptr = m;
+            }
+        }
+        return 1;
+    }
+    /* Fast path B: innermost axis kept & contiguous (conv2d_bias, lenet, resnet). */
+    int inner_ax = ndim - 1;
+    npy_intp inner_n = in->dimensions[inner_ax];
+    npy_intp elem_bytes = (typenum == NPY_DOUBLE) ? (npy_intp)sizeof(double) : (npy_intp)sizeof(float);
+    if (!reduced[inner_ax] && in->strides[inner_ax] == elem_bytes &&
+        out_st_for_in[inner_ax] == elem_bytes) {
+        npy_intp outer_n = total_in / inner_n;
+        npy_intp coords[NPY_MAXDIMS] = {0};
+        npy_intp in_off = 0, out_off = 0;
+        int red_nonzero = 0;
+        for (npy_intp o = 0; o < outer_n; o++) {
+            const char *src = in_ptr + in_off;
+            char *dst = out_ptr + out_off;
+            if (red_nonzero == 0) {
+                memcpy(dst, src, (size_t)inner_n * (size_t)elem_bytes);
+            }
+            else if (typenum == NPY_DOUBLE) {
+                const double *sp = (const double *)src;
+                double *dp = (double *)dst;
+                if (is_sum) {
+                    for (npy_intp k = 0; k < inner_n; k++) dp[k] += sp[k];
+                }
+                else {
+                    for (npy_intp k = 0; k < inner_n; k++) {
+                        double a = dp[k], b = sp[k];
+                        dp[k] = (a >= b || npy_isnan(a)) ? a : b;
+                    }
+                }
+            }
+            else {
+                const float *sp = (const float *)src;
+                float *dp = (float *)dst;
+                if (is_sum) {
+                    for (npy_intp k = 0; k < inner_n; k++) dp[k] += sp[k];
+                }
+                else {
+                    for (npy_intp k = 0; k < inner_n; k++) {
+                        float a = dp[k], b = sp[k];
+                        dp[k] = (a >= b || npy_isnan(a)) ? a : b;
+                    }
+                }
+            }
+            for (int d = inner_ax - 1; d >= 0; d--) {
+                if (reduced[d] && coords[d] == 0) red_nonzero++;
+                coords[d]++;
+                in_off += in->strides[d];
+                out_off += out_st_for_in[d];
+                if (coords[d] < in->dimensions[d]) break;
+                coords[d] = 0;
+                if (reduced[d]) red_nonzero--;
+                in_off -= in->dimensions[d] * in->strides[d];
+                out_off -= in->dimensions[d] * out_st_for_in[d];
+            }
+        }
+        return 1;
+    }
+    /* Fast path C: innermost axis reduced (e.g. softmax axis=-1). */
+    if (reduced[inner_ax]) {
+        npy_intp outer_n = total_in / inner_n;
+        npy_intp coords[NPY_MAXDIMS] = {0};
+        npy_intp in_off = 0, out_off = 0;
+        npy_intp in_ist = in->strides[inner_ax];
+        int red_nonzero = 0;
+        for (npy_intp o = 0; o < outer_n; o++) {
+            const char *src = in_ptr + in_off;
+            char *dst = out_ptr + out_off;
+            if (typenum == NPY_DOUBLE) {
+                double val;
+                if (is_sum) {
+                    val = (red_nonzero == 0) ? 0.0 : *(double *)dst;
+                    if (in_ist == (npy_intp)sizeof(double)) {
+                        const double *sp = (const double *)src;
+                        for (npy_intp k = 0; k < inner_n; k++) val += sp[k];
+                    }
+                    else {
+                        for (npy_intp k = 0; k < inner_n; k++) val += *(const double *)(src + k * in_ist);
+                    }
+                }
+                else {
+                    val = (red_nonzero == 0) ? *(const double *)src : *(double *)dst;
+                    npy_intp k0 = (red_nonzero == 0) ? 1 : 0;
+                    for (npy_intp k = k0; k < inner_n; k++) {
+                        double b = *(const double *)(src + k * in_ist);
+                        val = (val >= b || npy_isnan(val)) ? val : b;
+                    }
+                }
+                *(double *)dst = val;
+            }
+            else {
+                float val;
+                if (is_sum) {
+                    val = (red_nonzero == 0) ? 0.0f : *(float *)dst;
+                    if (in_ist == (npy_intp)sizeof(float)) {
+                        const float *sp = (const float *)src;
+                        for (npy_intp k = 0; k < inner_n; k++) val += sp[k];
+                    }
+                    else {
+                        for (npy_intp k = 0; k < inner_n; k++) val += *(const float *)(src + k * in_ist);
+                    }
+                }
+                else {
+                    val = (red_nonzero == 0) ? *(const float *)src : *(float *)dst;
+                    npy_intp k0 = (red_nonzero == 0) ? 1 : 0;
+                    for (npy_intp k = k0; k < inner_n; k++) {
+                        float b = *(const float *)(src + k * in_ist);
+                        val = (val >= b || npy_isnan(val)) ? val : b;
+                    }
+                }
+                *(float *)dst = val;
+            }
+            for (int d = inner_ax - 1; d >= 0; d--) {
+                if (reduced[d] && coords[d] == 0) red_nonzero++;
+                coords[d]++;
+                in_off += in->strides[d];
+                out_off += out_st_for_in[d];
+                if (coords[d] < in->dimensions[d]) break;
+                coords[d] = 0;
+                if (reduced[d]) red_nonzero--;
+                in_off -= in->dimensions[d] * in->strides[d];
+                out_off -= in->dimensions[d] * out_st_for_in[d];
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
 typedef struct {
     struct PyJitExecPlan *plan;
     char *data[NUMPY_CROSSJIT_MAX_SLOTS];
@@ -557,27 +760,30 @@ numpy_crossjit_invoke_stage(NumpyCrossJitStageContext *context, uint8_t i)
     values[stage->output] = fact;
     if (numpy_crossjit_is_reduction(stage->semantic_op)) {
         const NumpyCrossJitArrayFact *in = values[stage->left];
-        PyArrayObject *iv = (PyArrayObject *)PyArray_New(
-            &PyArray_Type, in->ndim, in->dimensions, in->typenum,
-            in->strides, data[stage->left], 0, NPY_ARRAY_ALIGNED, NULL);
-        if (!iv) return PYJIT_RESULT_ERROR;
-        crossjit_stats.internal_object_allocations++;
-        PyArrayObject *ov = (PyArrayObject *)PyArray_New(
-            &PyArray_Type, fact->ndim, fact->dimensions, fact->typenum,
-            fact->strides, data[stage->output], 0,
-            NPY_ARRAY_ALIGNED | NPY_ARRAY_WRITEABLE, NULL);
-        if (!ov) { Py_DECREF(iv); return PYJIT_RESULT_ERROR; }
-        crossjit_stats.internal_object_allocations++;
-        PyUFuncObject *ufunc = (PyUFuncObject *)(
-            (stage->semantic_op == NUMPY_CROSSJIT_ADD_REDUCE ||
-             stage->semantic_op == NUMPY_CROSSJIT_SUM) ?
-            crossjit_state.add : crossjit_state.maximum);
-        PyArrayObject *reduced = numpy_crossjit_reduce_no_callbacks(
-            ufunc, iv, ov, stage->axis_count, stage->axes, stage->keepdims);
-        Py_DECREF(iv);
-        Py_DECREF(ov);
-        if (!reduced) return PYJIT_RESULT_ERROR;
-        Py_DECREF(reduced);
+        int is_sum = (stage->semantic_op == NUMPY_CROSSJIT_ADD_REDUCE ||
+                      stage->semantic_op == NUMPY_CROSSJIT_SUM);
+        if (!numpy_crossjit_fast_reduce(
+                in, data[stage->left], fact, data[stage->output],
+                stage->axis_count, stage->axes, stage->keepdims, is_sum)) {
+            PyArrayObject *iv = (PyArrayObject *)PyArray_New(
+                &PyArray_Type, in->ndim, in->dimensions, in->typenum,
+                in->strides, data[stage->left], 0, NPY_ARRAY_ALIGNED, NULL);
+            if (!iv) return PYJIT_RESULT_ERROR;
+            crossjit_stats.internal_object_allocations++;
+            PyArrayObject *ov = (PyArrayObject *)PyArray_New(
+                &PyArray_Type, fact->ndim, fact->dimensions, fact->typenum,
+                fact->strides, data[stage->output], 0,
+                NPY_ARRAY_ALIGNED | NPY_ARRAY_WRITEABLE, NULL);
+            if (!ov) { Py_DECREF(iv); return PYJIT_RESULT_ERROR; }
+            crossjit_stats.internal_object_allocations++;
+            PyUFuncObject *ufunc = (PyUFuncObject *)(is_sum ? crossjit_state.add : crossjit_state.maximum);
+            PyArrayObject *reduced = numpy_crossjit_reduce_no_callbacks(
+                ufunc, iv, ov, stage->axis_count, stage->axes, stage->keepdims);
+            Py_DECREF(iv);
+            Py_DECREF(ov);
+            if (!reduced) return PYJIT_RESULT_ERROR;
+            Py_DECREF(reduced);
+        }
     }
     else if (stage->unary_entry) {
         PyUFuncObject *ufunc = (PyUFuncObject *)(

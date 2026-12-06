@@ -18,7 +18,16 @@ typedef enum {
     CJ_OP_MINIMUM = 5,
     CJ_OP_MAXIMUM = 6,
     CJ_OP_SQRT = 7,
+    CJ_OP_SQUARE = 8,
+    CJ_OP_ABS = 9,
 } CjPrimitiveOpcode;
+
+typedef enum {
+    CJ_DTYPE_F64 = 0,
+    CJ_DTYPE_F32 = 1,
+    CJ_DTYPE_I32 = 2,
+    CJ_DTYPE_I64 = 3,
+} CjDtypeKind;
 
 typedef struct {
     uint8_t op;
