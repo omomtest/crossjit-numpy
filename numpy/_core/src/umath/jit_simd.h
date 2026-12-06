@@ -82,8 +82,8 @@ cj_neon_max_f32(float32x4_t a, float32x4_t b)
 }
 
 #define CJ_DEFINE_SIMD_TILE_OP(NAME, CT, VT, LANES, VLD, VST, VDUP,           \
-                               VADD, VSUB, VMUL, VDIV, VNEG, VMIN, VMAX,      \
-                               SMIN, SMAX)                                    \
+                               VADD, VSUB, VMUL, VDIV, VNEG, VSQRT,           \
+                               VMIN, VMAX, SMIN, SMAX, SSQRT)                 \
 static inline int                                                             \
 NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
      const CT *restrict rp, int r_scalar,                                     \
@@ -146,6 +146,17 @@ NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
                 for (; k + LANES <= count; k += LANES)                        \
                     VST(op_out + k, VNEG(VLD(lp + k)));                       \
                 for (; k < count; k++) op_out[k] = -lp[k];                    \
+                return 1;                                                     \
+            case CJ_OP_SQRT:                                                  \
+                for (; k + 4 * LANES <= count; k += 4 * LANES) {              \
+                    VST(op_out + k,             VSQRT(VLD(lp + k)));          \
+                    VST(op_out + k + LANES,     VSQRT(VLD(lp + k + LANES)));  \
+                    VST(op_out + k + 2 * LANES, VSQRT(VLD(lp + k + 2 * LANES))); \
+                    VST(op_out + k + 3 * LANES, VSQRT(VLD(lp + k + 3 * LANES))); \
+                }                                                             \
+                for (; k + LANES <= count; k += LANES)                        \
+                    VST(op_out + k, VSQRT(VLD(lp + k)));                      \
+                for (; k < count; k++) op_out[k] = SSQRT(lp[k]);              \
                 return 1;                                                     \
             case CJ_OP_MINIMUM:                                               \
                 for (; k + LANES <= count; k += LANES)                        \
@@ -215,6 +226,13 @@ NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
                 for (; k < count; k++) op_out[k] = -ls;                       \
                 return 1;                                                     \
             }                                                                 \
+            case CJ_OP_SQRT: {                                                \
+                CT sv = SSQRT(ls);                                            \
+                VT v = VDUP(sv);                                              \
+                for (; k + LANES <= count; k += LANES) VST(op_out + k, v);    \
+                for (; k < count; k++) op_out[k] = sv;                        \
+                return 1;                                                     \
+            }                                                                 \
             case CJ_OP_MINIMUM:                                               \
                 for (; k + LANES <= count; k += LANES)                        \
                     VST(op_out + k, VMIN(lv, VLD(rp + k)));                   \
@@ -282,6 +300,11 @@ NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
                     VST(op_out + k, VNEG(VLD(lp + k)));                       \
                 for (; k < count; k++) op_out[k] = -lp[k];                    \
                 return 1;                                                     \
+            case CJ_OP_SQRT:                                                  \
+                for (; k + LANES <= count; k += LANES)                        \
+                    VST(op_out + k, VSQRT(VLD(lp + k)));                      \
+                for (; k < count; k++) op_out[k] = SSQRT(lp[k]);              \
+                return 1;                                                     \
             case CJ_OP_MINIMUM:                                               \
                 for (; k + LANES <= count; k += LANES)                        \
                     VST(op_out + k, VMIN(VLD(lp + k), rv));                   \
@@ -303,6 +326,7 @@ NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
         case CJ_OP_MULTIPLY: res = lv * rv; break;                            \
         case CJ_OP_TRUE_DIVIDE: res = lv / rv; break;                         \
         case CJ_OP_NEGATIVE: res = -lv; break;                                \
+        case CJ_OP_SQRT: res = SSQRT(lv); break;                              \
         case CJ_OP_MINIMUM: res = SMIN(lv, rv); break;                        \
         case CJ_OP_MAXIMUM: res = SMAX(lv, rv); break;                        \
         default: return 0;                                                    \
@@ -316,14 +340,14 @@ NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
 CJ_DEFINE_SIMD_TILE_OP(cj_simd_tile_op_f64, double, float64x2_t, 2,
                        vld1q_f64, vst1q_f64, vdupq_n_f64,
                        vaddq_f64, vsubq_f64, vmulq_f64, vdivq_f64, vnegq_f64,
-                       cj_neon_min_f64, cj_neon_max_f64,
-                       cj_simd_scalar_min_f64, cj_simd_scalar_max_f64)
+                       vsqrtq_f64, cj_neon_min_f64, cj_neon_max_f64,
+                       cj_simd_scalar_min_f64, cj_simd_scalar_max_f64, npy_sqrt)
 
 CJ_DEFINE_SIMD_TILE_OP(cj_simd_tile_op_f32, float, float32x4_t, 4,
                        vld1q_f32, vst1q_f32, vdupq_n_f32,
                        vaddq_f32, vsubq_f32, vmulq_f32, vdivq_f32, vnegq_f32,
-                       cj_neon_min_f32, cj_neon_max_f32,
-                       cj_simd_scalar_min_f32, cj_simd_scalar_max_f32)
+                       vsqrtq_f32, cj_neon_min_f32, cj_neon_max_f32,
+                       cj_simd_scalar_min_f32, cj_simd_scalar_max_f32, npy_sqrtf)
 
 #elif defined(CJ_SIMD_AVX2)
 
@@ -368,8 +392,8 @@ cj_avx2_max_f32(__m256 a, __m256 b)
 }
 
 #define CJ_DEFINE_SIMD_TILE_OP(NAME, CT, VT, LANES, VLD, VST, VDUP,           \
-                               VADD, VSUB, VMUL, VDIV, VNEG, VMIN, VMAX,      \
-                               SMIN, SMAX)                                    \
+                               VADD, VSUB, VMUL, VDIV, VNEG, VSQRT,           \
+                               VMIN, VMAX, SMIN, SMAX, SSQRT)                 \
 static inline int                                                             \
 NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
      const CT *restrict rp, int r_scalar,                                     \
@@ -402,6 +426,11 @@ NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
                 for (; k + LANES <= count; k += LANES)                        \
                     VST(op_out + k, VNEG(VLD(lp + k)));                       \
                 for (; k < count; k++) op_out[k] = -lp[k];                    \
+                return 1;                                                     \
+            case CJ_OP_SQRT:                                                  \
+                for (; k + LANES <= count; k += LANES)                        \
+                    VST(op_out + k, VSQRT(VLD(lp + k)));                      \
+                for (; k < count; k++) op_out[k] = SSQRT(lp[k]);              \
                 return 1;                                                     \
             case CJ_OP_MINIMUM:                                               \
                 for (; k + LANES <= count; k += LANES)                        \
@@ -488,6 +517,11 @@ NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
                     VST(op_out + k, VNEG(VLD(lp + k)));                       \
                 for (; k < count; k++) op_out[k] = -lp[k];                    \
                 return 1;                                                     \
+            case CJ_OP_SQRT:                                                  \
+                for (; k + LANES <= count; k += LANES)                        \
+                    VST(op_out + k, VSQRT(VLD(lp + k)));                      \
+                for (; k < count; k++) op_out[k] = SSQRT(lp[k]);              \
+                return 1;                                                     \
             case CJ_OP_MINIMUM:                                               \
                 for (; k + LANES <= count; k += LANES)                        \
                     VST(op_out + k, VMIN(VLD(lp + k), rv));                   \
@@ -522,18 +556,18 @@ NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
 CJ_DEFINE_SIMD_TILE_OP(cj_simd_tile_op_f64, double, __m256d, 4,
                        _mm256_loadu_pd, _mm256_storeu_pd, _mm256_set1_pd,
                        _mm256_add_pd, _mm256_sub_pd, _mm256_mul_pd, _mm256_div_pd,
-                       cj_avx2_neg_f64, cj_avx2_min_f64, cj_avx2_max_f64,
-                       cj_simd_scalar_min_f64, cj_simd_scalar_max_f64)
+                       cj_avx2_neg_f64, _mm256_sqrt_pd, cj_avx2_min_f64, cj_avx2_max_f64,
+                       cj_simd_scalar_min_f64, cj_simd_scalar_max_f64, npy_sqrt)
 
 CJ_DEFINE_SIMD_TILE_OP(cj_simd_tile_op_f32, float, __m256, 8,
                        _mm256_loadu_ps, _mm256_storeu_ps, _mm256_set1_ps,
                        _mm256_add_ps, _mm256_sub_ps, _mm256_mul_ps, _mm256_div_ps,
-                       cj_avx2_neg_f32, cj_avx2_min_f32, cj_avx2_max_f32,
-                       cj_simd_scalar_min_f32, cj_simd_scalar_max_f32)
+                       cj_avx2_neg_f32, _mm256_sqrt_ps, cj_avx2_min_f32, cj_avx2_max_f32,
+                       cj_simd_scalar_min_f32, cj_simd_scalar_max_f32, npy_sqrtf)
 
 #else /* Portable scalar fallback */
 
-#define CJ_DEFINE_SCALAR_TILE_OP(NAME, CT, SMIN, SMAX)                        \
+#define CJ_DEFINE_SCALAR_TILE_OP(NAME, CT, SMIN, SMAX, SSQRT)                 \
 static inline int                                                             \
 NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
      const CT *restrict rp, int r_scalar,                                     \
@@ -548,6 +582,7 @@ NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
             case CJ_OP_MULTIPLY: op_out[k] = a * b; break;                    \
             case CJ_OP_TRUE_DIVIDE: op_out[k] = a / b; break;                 \
             case CJ_OP_NEGATIVE: op_out[k] = -a; break;                       \
+            case CJ_OP_SQRT: op_out[k] = SSQRT(a); break;                     \
             case CJ_OP_MINIMUM: op_out[k] = SMIN(a, b); break;                \
             case CJ_OP_MAXIMUM: op_out[k] = SMAX(a, b); break;                \
             default: return 0;                                                \
@@ -557,9 +592,9 @@ NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
 }
 
 CJ_DEFINE_SCALAR_TILE_OP(cj_simd_tile_op_f64, double,
-                         cj_simd_scalar_min_f64, cj_simd_scalar_max_f64)
+                         cj_simd_scalar_min_f64, cj_simd_scalar_max_f64, npy_sqrt)
 CJ_DEFINE_SCALAR_TILE_OP(cj_simd_tile_op_f32, float,
-                         cj_simd_scalar_min_f32, cj_simd_scalar_max_f32)
+                         cj_simd_scalar_min_f32, cj_simd_scalar_max_f32, npy_sqrtf)
 
 #endif
 
@@ -635,18 +670,48 @@ cj_simd_row_cb_##SUFFIX(                                                      \
             c->nodes, c->node_count, c->input_count, c->output_slot,          \
             row_inputs, inner_strides, (CT *)dst_row, inner_size);            \
     }                                                                         \
+    /* P2.4: hoist input_kind classification outside the tile loop. */        \
+    CT gather_buf[NUMPY_CROSSJIT_MAX_INPUTS][CJ_SIMD_TILE];                   \
+    CT tmp_buf[NUMPY_CROSSJIT_MAX_NODES][CJ_SIMD_TILE];                       \
     CT tile_out[CJ_SIMD_TILE];                                                \
+    uint8_t input_kind[NUMPY_CROSSJIT_MAX_INPUTS];                            \
+    for (uint8_t in = 0; in < c->input_count; in++) {                         \
+        if (inner_strides[in] == 0) input_kind[in] = 0;                       \
+        else if (inner_strides[in] == (npy_intp)sizeof(CT)) input_kind[in] = 1; \
+        else input_kind[in] = 2;                                              \
+    }                                                                         \
     for (npy_intp base = 0; base < inner_size; base += CJ_SIMD_TILE) {        \
         npy_intp count = (inner_size - base) < CJ_SIMD_TILE ?                 \
             (inner_size - base) : CJ_SIMD_TILE;                               \
-        const void *tile_inputs[NUMPY_CROSSJIT_MAX_INPUTS];                   \
+        const CT *ptrs[NUMPY_CROSSJIT_MAX_SLOTS];                             \
+        uint8_t is_scalar[NUMPY_CROSSJIT_MAX_SLOTS] = {0};                    \
         for (uint8_t in = 0; in < c->input_count; in++) {                     \
-            tile_inputs[in] = (const char *)row_inputs[in] + base * inner_strides[in]; \
+            if (input_kind[in] == 0) {                                        \
+                ptrs[in] = (const CT *)row_inputs[in];                        \
+                is_scalar[in] = 1;                                            \
+            }                                                                 \
+            else if (input_kind[in] == 1) {                                   \
+                ptrs[in] = (const CT *)row_inputs[in] + base;                 \
+            }                                                                 \
+            else {                                                            \
+                const char *src = (const char *)row_inputs[in] + base * inner_strides[in]; \
+                npy_intp st = inner_strides[in];                              \
+                for (npy_intp k = 0; k < count; k++) {                        \
+                    gather_buf[in][k] = *(const CT *)(src + k * st);          \
+                }                                                             \
+                ptrs[in] = gather_buf[in];                                    \
+            }                                                                 \
         }                                                                     \
-        if (!cj_simd_row_##SUFFIX(                                            \
-                c->nodes, c->node_count, c->input_count, c->output_slot,      \
-                tile_inputs, inner_strides, tile_out, count)) {               \
-            return 0;                                                         \
+        for (uint8_t n = 0; n < c->node_count; n++) {                         \
+            const NumpyCrossJitKernelNode *node = &c->nodes[n];               \
+            CT *dst = (node->output == c->output_slot) ? tile_out : tmp_buf[n]; \
+            if (!TILE_OP(node->op, ptrs[node->left], is_scalar[node->left],   \
+                         ptrs[node->right], is_scalar[node->right],           \
+                         dst, count)) {                                       \
+                return 0;                                                     \
+            }                                                                 \
+            ptrs[node->output] = dst;                                         \
+            is_scalar[node->output] = 0;                                      \
         }                                                                     \
         char *dst = dst_row + base * out_inner_stride;                        \
         for (npy_intp k = 0; k < count; k++) {                                \

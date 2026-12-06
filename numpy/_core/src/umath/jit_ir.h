@@ -17,6 +17,7 @@ typedef enum {
     CJ_OP_NEGATIVE = 4,
     CJ_OP_MINIMUM = 5,
     CJ_OP_MAXIMUM = 6,
+    CJ_OP_SQRT = 7,
 } CjPrimitiveOpcode;
 
 typedef struct {

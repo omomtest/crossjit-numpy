@@ -2,10 +2,32 @@
 typedef struct {
     PyUFuncObject *ufunc;
     int count;
+    int f64_idx;
+    int f32_idx;
+    int i32_idx;
+    int i64_idx;
     PyUFuncGenericFunction functions[64];
     void *data[64];
 } NumpyCrossJitBuiltin;
 static NumpyCrossJitBuiltin numpy_crossjit_builtins[11];
+
+static int
+cj_find_homogeneous_ufunc_idx(PyUFuncObject *ufunc, int dtype)
+{
+    for (int j = 0; j < ufunc->ntypes; j++) {
+        int same = 1;
+        for (int a = 0; a < ufunc->nargs; a++) {
+            if (ufunc->types[j * ufunc->nargs + a] != dtype) {
+                same = 0;
+                break;
+            }
+        }
+        if (same) {
+            return j;
+        }
+    }
+    return -1;
+}
 
 static void
 numpy_crossjit_capture_builtins(void)
@@ -21,6 +43,7 @@ numpy_crossjit_capture_builtins(void)
         PyUFuncObject *ufunc = (PyUFuncObject *)objects[i];
         NumpyCrossJitBuiltin *trusted = &numpy_crossjit_builtins[i];
         trusted->ufunc = ufunc;
+        trusted->f64_idx = trusted->f32_idx = trusted->i32_idx = trusted->i64_idx = -1;
         if (!ufunc || ufunc->ntypes > 64) {
             continue;
         }
@@ -29,6 +52,11 @@ numpy_crossjit_capture_builtins(void)
                (size_t)ufunc->ntypes * sizeof(trusted->functions[0]));
         memcpy(trusted->data, ufunc->data,
                (size_t)ufunc->ntypes * sizeof(trusted->data[0]));
+        trusted->f64_idx = cj_find_homogeneous_ufunc_idx(ufunc, NPY_DOUBLE);
+        trusted->f32_idx = cj_find_homogeneous_ufunc_idx(ufunc, NPY_FLOAT);
+        trusted->i32_idx = cj_find_homogeneous_ufunc_idx(ufunc, NPY_INT);
+        trusted->i64_idx = cj_find_homogeneous_ufunc_idx(
+            ufunc, sizeof(npy_long) == 8 ? NPY_LONG : NPY_LONGLONG);
     }
 }
 
@@ -43,6 +71,28 @@ numpy_crossjit_builtin_unchanged(int i)
                   (size_t)trusted->count * sizeof(trusted->functions[0])) == 0 &&
            memcmp(ufunc->data, trusted->data,
                   (size_t)trusted->count * sizeof(trusted->data[0])) == 0;
+}
+
+/* O(1) hot-path ufunc check for a specific guarded dtype (P1.1). */
+static inline int
+numpy_crossjit_builtin_dtype_unchanged(int i, int typenum)
+{
+    const NumpyCrossJitBuiltin *trusted = &numpy_crossjit_builtins[i];
+    PyUFuncObject *ufunc = trusted->ufunc;
+    if (!ufunc || trusted->count <= 0 || ufunc->ntypes != trusted->count ||
+        ufunc->userloops != NULL) {
+        return 0;
+    }
+    int idx = -1;
+    if (typenum == NPY_DOUBLE) idx = trusted->f64_idx;
+    else if (typenum == NPY_FLOAT) idx = trusted->f32_idx;
+    else if (typenum == NPY_INT) idx = trusted->i32_idx;
+    else if (typenum == NPY_LONG || typenum == NPY_LONGLONG) idx = trusted->i64_idx;
+    if (idx >= 0) {
+        return ufunc->functions[idx] == trusted->functions[idx] &&
+               ufunc->data[idx] == trusted->data[idx];
+    }
+    return numpy_crossjit_builtin_unchanged(i);
 }
 
 static void

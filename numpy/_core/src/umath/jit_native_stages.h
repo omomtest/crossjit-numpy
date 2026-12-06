@@ -400,6 +400,9 @@ numpy_crossjit_build_stages(const PyJitRegionView *region, struct PyJitExecPlan 
     if (!admit) {
         return PYJIT_PREPARE_UNPROFITABLE;
     }
+    /* P3.2: enable shape-polymorphic execution for macro-op stages (eliminates
+     * shape guard misses in variable-size loops like lenet/lu/cholesky). */
+    guards->shape_polymorphic = 1;
     crossjit_stats.stage_plans_built++;
     return PYJIT_PREPARE_ACCEPT;
 }
@@ -443,6 +446,7 @@ typedef struct {
     union {double d;float f;npy_int64 i64;npy_int32 i32;}
         scalar_results[NUMPY_CROSSJIT_MAX_SLOTS];
     uint8_t heap_owned[NUMPY_CROSSJIT_MAX_SLOTS];
+    NumpyCrossJitArrayFact rt_facts[NUMPY_CROSSJIT_MAX_SLOTS];
     const NumpyCrossJitArrayFact *values[NUMPY_CROSSJIT_MAX_SLOTS];
     PyArrayObject *output;
     char barrier;
@@ -456,7 +460,55 @@ numpy_crossjit_invoke_stage(NumpyCrossJitStageContext *context, uint8_t i)
     uint8_t *heap_owned = context->heap_owned;
     const NumpyCrossJitArrayFact **values = context->values;
     NumpyCrossJitStage *stage = &plan->stages[i];
-    NumpyCrossJitArrayFact *fact = &stage->domain;
+    NumpyCrossJitArrayFact *fact = &context->rt_facts[stage->output];
+    if (!plan->guards->shape_polymorphic) {
+        *fact = stage->domain;
+    }
+    else {
+        /* P3.2: compute stage output shape dynamically from runtime inputs. */
+        NumpyCrossJitStage tmp_stage = *stage;
+        if (numpy_crossjit_is_reduction(stage->semantic_op)) {
+            const NumpyCrossJitArrayFact *in = values[stage->left];
+            npy_bool flags[NPY_MAXDIMS] = {0};
+            for (uint8_t a = 0; a < stage->axis_count; a++) {
+                int ax = stage->axes[a];
+                if (ax < 0 || ax >= in->ndim || in->dimensions[ax] == 0) {
+                    return PYJIT_RESULT_MISS;
+                }
+                flags[ax] = 1;
+            }
+            if (!numpy_crossjit_stage_c_order(in)) return PYJIT_RESULT_MISS;
+            memset(fact, 0, sizeof(*fact));
+            fact->typenum = in->typenum;
+            for (uint8_t d = 0; d < in->ndim; d++) {
+                if (!flags[d] || stage->keepdims) {
+                    fact->dimensions[fact->ndim++] = flags[d] ? 1 : in->dimensions[d];
+                }
+            }
+            if ((fact->ndim == 0) != stage->scalar_result ||
+                !numpy_crossjit_stage_contiguous(fact)) {
+                return PYJIT_RESULT_MISS;
+            }
+        }
+        else if (stage->unary_entry) {
+            const NumpyCrossJitArrayFact *in = values[stage->left];
+            if (in->ndim > 1 && !in->c_contiguous) return PYJIT_RESULT_MISS;
+            if (!numpy_crossjit_stage_shape(NUMPY_CROSSJIT_ADD, in, in, &tmp_stage) ||
+                tmp_stage.scalar_result != stage->scalar_result) {
+                return PYJIT_RESULT_MISS;
+            }
+            *fact = tmp_stage.domain;
+        }
+        else {
+            if (!numpy_crossjit_stage_shape((NumpyCrossJitOp)stage->semantic_op,
+                                            values[stage->left], values[stage->right],
+                                            &tmp_stage) ||
+                tmp_stage.scalar_result != stage->scalar_result) {
+                return PYJIT_RESULT_MISS;
+            }
+            *fact = tmp_stage.domain;
+        }
+    }
     uint64_t count = numpy_crossjit_domain_elements(fact);
     size_t width = numpy_crossjit_dtype_width(fact->typenum);
     if (count > NPY_MAX_INTP / width) {
@@ -464,7 +516,17 @@ numpy_crossjit_invoke_stage(NumpyCrossJitStageContext *context, uint8_t i)
     }
     int is_final = (i + 1 == plan->stage_count);
     int is_reused_prev = (plan->reuse_final_loop && i + 2 == plan->stage_count);
-    if (plan->reuse_final_loop && is_final) {
+    /* Under shape_polymorphic, only reuse if runtime shapes match. */
+    int can_reuse = plan->reuse_final_loop;
+    if (can_reuse && is_final && plan->guards->shape_polymorphic) {
+        const NumpyCrossJitArrayFact *prev_f = values[plan->stages[i - 1].output];
+        if (prev_f->ndim != fact->ndim ||
+            memcmp(prev_f->dimensions, fact->dimensions, (size_t)fact->ndim * sizeof(npy_intp)) != 0 ||
+            memcmp(prev_f->strides, fact->strides, (size_t)fact->ndim * sizeof(npy_intp)) != 0) {
+            return PYJIT_RESULT_MISS;
+        }
+    }
+    if (can_reuse && is_final) {
         data[stage->output] = data[plan->stages[i - 1].output];
     }
     else if ((is_final || is_reused_prev) && !stage->scalar_result) {
@@ -602,8 +664,10 @@ numpy_crossjit_execute_stages(struct PyJitExecPlan *plan, PyObject *const *input
                               PyObject **result, uint64_t started)
 {
     const struct PyJitGuardPlan *guards = plan->guards;
-    NumpyCrossJitStageContext context = {0};
+    NumpyCrossJitStageContext context;
     context.plan = plan;
+    context.output = NULL;
+    memset(context.heap_owned, 0, (size_t)(guards->input_count + plan->stage_count));
     char **data = context.data;
     uint8_t *heap_owned = context.heap_owned;
     double scalars[NUMPY_CROSSJIT_MAX_INPUTS];
@@ -636,7 +700,19 @@ numpy_crossjit_execute_stages(struct PyJitExecPlan *plan, PyObject *const *input
             else { scalars[i] = v; data[i] = (char *)&scalars[i]; }
         }
         else {
-            data[i] = PyArray_BYTES((PyArrayObject *)inputs[i]);
+            PyArrayObject *arr = (PyArrayObject *)inputs[i];
+            data[i] = PyArray_BYTES(arr);
+            if (guards->shape_polymorphic) {
+                NumpyCrossJitArrayFact *rf = &context.rt_facts[i];
+                rf->typenum = PyArray_TYPE(arr);
+                rf->ndim = (uint8_t)PyArray_NDIM(arr);
+                rf->c_contiguous = PyArray_IS_C_CONTIGUOUS(arr);
+                rf->native_byteorder = 1;
+                rf->aligned = 1;
+                memcpy(rf->dimensions, PyArray_DIMS(arr), (size_t)rf->ndim * sizeof(npy_intp));
+                memcpy(rf->strides, PyArray_STRIDES(arr), (size_t)rf->ndim * sizeof(npy_intp));
+                values[i] = rf;
+            }
         }
     }
     for (uint8_t i = 0; i < plan->stage_count; i++) {

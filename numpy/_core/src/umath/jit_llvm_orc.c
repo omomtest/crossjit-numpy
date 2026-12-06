@@ -22,6 +22,7 @@
 #include <llvm-c/Orc.h>
 #include <llvm-c/Target.h>
 #include <llvm-c/TargetMachine.h>
+#include <llvm-c/Transforms/PassBuilder.h>
 
 #include "jit_llvm_orc.h"
 
@@ -35,6 +36,7 @@ typedef struct {
 } CjTierBCacheEntry;
 
 static LLVMOrcLLJITRef g_lljit = NULL;
+static LLVMTargetMachineRef g_tm = NULL;
 static int g_init_attempted = 0;
 static uint64_t g_fn_counter = 0;
 static CjTierBCacheEntry g_cache[CJ_TIERB_CACHE_CAP];
@@ -86,12 +88,28 @@ cj_tierb_ensure_init(void)
         g_lljit = NULL;
         return 0;
     }
+    /* Create a host TargetMachine for running lightweight IR optimization passes (P2.1). */
+    char *triple = LLVMGetDefaultTargetTriple();
+    char *cpu = LLVMGetHostCPUName();
+    char *features = LLVMGetHostCPUFeatures();
+    LLVMTargetRef target = NULL;
+    char *err_msg = NULL;
+    if (LLVMGetTargetFromTriple(triple, &target, &err_msg) == 0 && target != NULL) {
+        g_tm = LLVMCreateTargetMachine(
+            target, triple, cpu, features,
+            LLVMCodeGenLevelAggressive, LLVMRelocDefault, LLVMCodeModelDefault);
+    }
+    if (err_msg != NULL) LLVMDisposeMessage(err_msg);
+    LLVMDisposeMessage(triple);
+    LLVMDisposeMessage(cpu);
+    LLVMDisposeMessage(features);
     return 1;
 }
 
 /* Emits one vector or scalar arithmetic op with strict IEEE-754 semantics. */
 static LLVMValueRef
-cj_emit_op(LLVMBuilderRef b, uint8_t op, LLVMValueRef lv, LLVMValueRef rv)
+cj_emit_op(LLVMModuleRef mod, LLVMBuilderRef b, uint8_t op,
+           LLVMValueRef lv, LLVMValueRef rv)
 {
     switch (op) {
         case CJ_OP_ADD:
@@ -104,6 +122,13 @@ cj_emit_op(LLVMBuilderRef b, uint8_t op, LLVMValueRef lv, LLVMValueRef rv)
             return LLVMBuildFDiv(b, lv, rv, "div");
         case CJ_OP_NEGATIVE:
             return LLVMBuildFNeg(b, lv, "neg");
+        case CJ_OP_SQRT: {
+            LLVMTypeRef ty = LLVMTypeOf(lv);
+            unsigned id = LLVMLookupIntrinsicID("llvm.sqrt", 9);
+            LLVMValueRef decl = LLVMGetIntrinsicDeclaration(mod, id, &ty, 1);
+            LLVMTypeRef fn_ty = LLVMIntrinsicGetType(LLVMGetModuleContext(mod), id, &ty, 1);
+            return LLVMBuildCall2(b, fn_ty, decl, &lv, 1, "sqrt");
+        }
         case CJ_OP_MINIMUM: {
             /* Exact NumPy NaN-preserving minimum: (a > b) ? b : a */
             LLVMValueRef cmp = LLVMBuildFCmp(b, LLVMRealOGT, lv, rv, "gt");
@@ -128,6 +153,7 @@ cj_emit_load_vec(
     LLVMValueRef scalar_splat, LLVMValueRef base_ptr, LLVMValueRef stride_val,
     LLVMValueRef idx_val)
 {
+    (void)i64_ty;
     if (is_scalar) {
         return scalar_splat;
     }
@@ -137,18 +163,15 @@ cj_emit_load_vec(
         LLVMSetAlignment(ld, (unsigned)elem_bytes);
         return ld;
     }
-    /* Constant-strided gather directly into vector register (no tmp_buf). */
+    /* Strength-reduced strided gather: single base offset + pointer increments (P2.1). */
     LLVMValueRef vec = LLVMGetUndef(vec_ty);
     LLVMValueRef base_off = LLVMBuildMul(b, idx_val, stride_val, "boff");
+    LLVMValueRef cur_ptr = LLVMBuildGEP2(b, i8_ty, base_ptr, &base_off, 1, "gp");
     for (int lane = 0; lane < vf; lane++) {
-        LLVMValueRef off = base_off;
         if (lane > 0) {
-            LLVMValueRef loff = LLVMBuildMul(
-                b, LLVMConstInt(i64_ty, (unsigned long long)lane, 0), stride_val, "loff");
-            off = LLVMBuildAdd(b, base_off, loff, "off");
+            cur_ptr = LLVMBuildGEP2(b, i8_ty, cur_ptr, &stride_val, 1, "gpn");
         }
-        LLVMValueRef gep = LLVMBuildGEP2(b, i8_ty, base_ptr, &off, 1, "gp");
-        LLVMValueRef val = LLVMBuildLoad2(b, elem_ty, gep, "gld");
+        LLVMValueRef val = LLVMBuildLoad2(b, elem_ty, cur_ptr, "gld");
         LLVMSetAlignment(val, (unsigned)elem_bytes);
         vec = LLVMBuildInsertElement(
             b, vec, val, LLVMConstInt(i32_ty, (unsigned long long)lane, 0), "vins");
@@ -165,6 +188,7 @@ cj_emit_store_vec(
     LLVMValueRef out_ptr, LLVMValueRef out_stride_val,
     LLVMValueRef idx_val, LLVMValueRef vec_val)
 {
+    (void)i64_ty;
     if (out_is_contig) {
         LLVMValueRef gep = LLVMBuildInBoundsGEP2(b, elem_ty, out_ptr, &idx_val, 1, "op");
         LLVMValueRef st = LLVMBuildStore(b, vec_val, gep);
@@ -172,17 +196,14 @@ cj_emit_store_vec(
         return;
     }
     LLVMValueRef base_off = LLVMBuildMul(b, idx_val, out_stride_val, "oboff");
+    LLVMValueRef cur_ptr = LLVMBuildGEP2(b, i8_ty, out_ptr, &base_off, 1, "osp");
     for (int lane = 0; lane < vf; lane++) {
-        LLVMValueRef off = base_off;
         if (lane > 0) {
-            LLVMValueRef loff = LLVMBuildMul(
-                b, LLVMConstInt(i64_ty, (unsigned long long)lane, 0), out_stride_val, "oloff");
-            off = LLVMBuildAdd(b, base_off, loff, "ooff");
+            cur_ptr = LLVMBuildGEP2(b, i8_ty, cur_ptr, &out_stride_val, 1, "ospn");
         }
         LLVMValueRef elem = LLVMBuildExtractElement(
             b, vec_val, LLVMConstInt(i32_ty, (unsigned long long)lane, 0), "vext");
-        LLVMValueRef gep = LLVMBuildGEP2(b, i8_ty, out_ptr, &off, 1, "osp");
-        LLVMValueRef st = LLVMBuildStore(b, elem, gep);
+        LLVMValueRef st = LLVMBuildStore(b, elem, cur_ptr);
         LLVMSetAlignment(st, (unsigned)elem_bytes);
     }
 }
@@ -190,7 +211,7 @@ cj_emit_store_vec(
 /* Evaluates the full DAG for one vector chunk starting at `idx_val`. */
 static int
 cj_emit_dag_vec(
-    LLVMBuilderRef b, const CjTierBKernelKey *key,
+    LLVMModuleRef mod, LLVMBuilderRef b, const CjTierBKernelKey *key,
     LLVMTypeRef elem_ty, LLVMTypeRef vec_ty,
     LLVMTypeRef i64_ty, LLVMTypeRef i8_ty, LLVMTypeRef i32_ty,
     int vf, int elem_bytes,
@@ -210,7 +231,7 @@ cj_emit_dag_vec(
     for (uint8_t n = 0; n < key->node_count; n++) {
         LLVMValueRef lv = slots[key->nodes[n].left];
         LLVMValueRef rv = slots[key->nodes[n].right];
-        LLVMValueRef res = cj_emit_op(b, key->nodes[n].op, lv, rv);
+        LLVMValueRef res = cj_emit_op(mod, b, key->nodes[n].op, lv, rv);
         if (res == NULL) {
             return 0;
         }
@@ -263,7 +284,12 @@ cj_compile_kernel(const CjTierBKernelKey *key)
     LLVMTypeRef fn_ty = LLVMFunctionType(void_ty, param_tys, 5, 0);
     LLVMValueRef fn = LLVMAddFunction(mod, fn_name, fn_ty);
 
-    /* Mark out parameter as noalias (caller proved non-overlap / fresh output). */
+    /* Mark inputs/strides readonly and out noalias (P2.1). */
+    unsigned readonly_kind = LLVMGetEnumAttributeKindForName("readonly", 8);
+    if (readonly_kind != 0) {
+        LLVMAddAttributeAtIndex(fn, 1, LLVMCreateEnumAttribute(ctx, readonly_kind, 0));
+        LLVMAddAttributeAtIndex(fn, 2, LLVMCreateEnumAttribute(ctx, readonly_kind, 0));
+    }
     unsigned noalias_kind = LLVMGetEnumAttributeKindForName("noalias", 7);
     if (noalias_kind != 0) {
         LLVMAddAttributeAtIndex(fn, 3, LLVMCreateEnumAttribute(ctx, noalias_kind, 0));
@@ -303,12 +329,12 @@ cj_compile_kernel(const CjTierBKernelKey *key)
         if (key->scalar_mask & (1u << in)) {
             LLVMValueRef sv = LLVMBuildLoad2(b, elem_ty, base_ptrs[in], "sc.val");
             scalar_vals[in] = sv;
-            LLVMValueRef splat = LLVMGetUndef(vec_ty);
-            for (int lane = 0; lane < vf; lane++) {
-                splat = LLVMBuildInsertElement(
-                    b, splat, sv, LLVMConstInt(i32_ty, (unsigned long long)lane, 0), "splat");
-            }
-            scalar_splats[in] = splat;
+            /* shufflevector splat (P2.1): cleaner IR -> single DUP/VBROADCAST. */
+            LLVMValueRef ins = LLVMBuildInsertElement(
+                b, LLVMGetUndef(vec_ty), sv, LLVMConstInt(i32_ty, 0, 0), "splat0");
+            LLVMTypeRef mask_ty = LLVMVectorType(i32_ty, (unsigned)vf);
+            scalar_splats[in] = LLVMBuildShuffleVector(
+                b, ins, LLVMGetUndef(vec_ty), LLVMConstNull(mask_ty), "splat");
         }
         else if (!(key->contig_input_mask & (1u << in))) {
             LLVMValueRef st_slot = LLVMBuildInBoundsGEP2(b, i64_ty, p_strides, &idx, 1, "st.slot");
@@ -335,7 +361,7 @@ cj_compile_kernel(const CjTierBKernelKey *key)
         LLVMValueRef ku = (u == 0) ? k4
             : LLVMBuildAdd(b, k4, LLVMConstInt(i64_ty, (unsigned long long)(u * vf), 0), "ku");
         ok = cj_emit_dag_vec(
-            b, key, elem_ty, vec_ty, i64_ty, i8_ty, i32_ty,
+            mod, b, key, elem_ty, vec_ty, i64_ty, i8_ty, i32_ty,
             vf, elem_bytes, base_ptrs, stride_vals, scalar_splats,
             p_out, p_out_stride, ku);
     }
@@ -354,7 +380,7 @@ cj_compile_kernel(const CjTierBKernelKey *key)
     LLVMPositionBuilderAtEnd(b, bb_vec1_body);
     if (ok) {
         ok = cj_emit_dag_vec(
-            b, key, elem_ty, vec_ty, i64_ty, i8_ty, i32_ty,
+            mod, b, key, elem_ty, vec_ty, i64_ty, i8_ty, i32_ty,
             vf, elem_bytes, base_ptrs, stride_vals, scalar_splats,
             p_out, p_out_stride, k1);
     }
@@ -389,7 +415,7 @@ cj_compile_kernel(const CjTierBKernelKey *key)
         }
         for (uint8_t n = 0; n < key->node_count; n++) {
             LLVMValueRef res = cj_emit_op(
-                b, key->nodes[n].op, sslots[key->nodes[n].left], sslots[key->nodes[n].right]);
+                mod, b, key->nodes[n].op, sslots[key->nodes[n].left], sslots[key->nodes[n].right]);
             if (res == NULL) {
                 ok = 0;
                 break;
@@ -423,6 +449,17 @@ cj_compile_kernel(const CjTierBKernelKey *key)
         LLVMOrcDisposeThreadSafeContext(ts_ctx);
         g_stats.compile_failures++;
         return NULL;
+    }
+
+    /* Run lightweight IR optimization passes (P2.1: instcombine, licm, gvn). */
+    if (g_tm != NULL) {
+        LLVMPassBuilderOptionsRef pb_opts = LLVMCreatePassBuilderOptions();
+        LLVMErrorRef pass_err = LLVMRunPasses(
+            mod, "function(instcombine,loop-mssa(licm),gvn)", g_tm, pb_opts);
+        if (pass_err != NULL) {
+            LLVMConsumeError(pass_err);
+        }
+        LLVMDisposePassBuilderOptions(pb_opts);
     }
 
     LLVMOrcThreadSafeModuleRef ts_mod = LLVMOrcCreateNewThreadSafeModule(mod, ts_ctx);

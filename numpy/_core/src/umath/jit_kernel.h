@@ -16,6 +16,7 @@ typedef CjPrimitiveOpcode NumpyCrossJitKernelOp;
 #define NUMPY_CROSSJIT_KERNEL_NEGATIVE CJ_OP_NEGATIVE
 #define NUMPY_CROSSJIT_KERNEL_MINIMUM CJ_OP_MINIMUM
 #define NUMPY_CROSSJIT_KERNEL_MAXIMUM CJ_OP_MAXIMUM
+#define NUMPY_CROSSJIT_KERNEL_SQRT CJ_OP_SQRT
 typedef CjKernelNode NumpyCrossJitKernelNode;
 
 /* Unified N-D row iteration driver shared by Tier-A SIMD, Tier-B LLVM ORC,
