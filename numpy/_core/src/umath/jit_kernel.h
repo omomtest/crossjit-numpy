@@ -127,4 +127,21 @@ int numpy_crossjit_kernel_strided(
     const npy_intp input_strides[][NPY_MAXDIMS], uint8_t ndim,
     const npy_intp *dimensions, void *output, npy_intp size);
 
+/* CrossJIT v4 explicit SIMD block-vectorized DAG executor (NEON / AVX2). */
+int numpy_crossjit_kernel_simd(
+    const NumpyCrossJitKernelNode *nodes, uint8_t node_count,
+    uint8_t input_count, uint16_t scalar_mask, uint8_t output_slot, int typenum,
+    const void *const *inputs,
+    const npy_intp input_strides[][NPY_MAXDIMS], uint8_t ndim,
+    const npy_intp *dimensions, void *output, npy_intp size);
+
+/* CrossJIT v4 strided-output explicit SIMD DAG executor for STORE_SUBSCR fusion. */
+int numpy_crossjit_kernel_simd_strided_out(
+    const NumpyCrossJitKernelNode *nodes, uint8_t node_count,
+    uint8_t input_count, uint16_t scalar_mask, uint8_t output_slot, int typenum,
+    const void *const *inputs,
+    const npy_intp input_strides[][NPY_MAXDIMS], uint8_t ndim,
+    const npy_intp *dimensions, void *output,
+    const npy_intp *out_strides, npy_intp size);
+
 #endif

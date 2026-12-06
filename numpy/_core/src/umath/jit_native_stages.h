@@ -443,7 +443,32 @@ numpy_crossjit_build_stages(const PyJitRegionView *region, struct PyJitExecPlan 
     if (!numpy_crossjit_audit_execution(plan->native_key,&description,&plan->execution))
         return PYJIT_PREPARE_UNSUPPORTED_CONTRACT;
     const char *calibration=Py_GETENV("NPY_CROSSJIT_NATIVE_CALIBRATION");
-    if (!numpy_crossjit_native_measured(plan->native_key) &&
+    int v4_stage_admit = 0;
+    if (numpy_crossjit_v4_vectorize_enabled()) {
+        PyJitRegionContext rctx = { .struct_size = sizeof(PyJitRegionContext) };
+        int has_rctx = (PyJit_RegionGetContext(region, &rctx) == 0);
+        if (plan->stage_count >= 2) {
+            /* Multi-stage fusion eliminates (stage_count - 1) intermediate
+             * allocations and memory round-trips: analytically profitable. */
+            uint64_t elems = numpy_crossjit_domain_elements(&plan->stages[plan->stage_count - 1].domain);
+            if (elems >= 16 || (has_rctx && rctx.in_counted_loop)) {
+                v4_stage_admit = 1;
+            }
+        }
+        else if (plan->stage_count == 1) {
+            /* Single-stage without intermediate elimination or store fusion:
+             * only admit high-dispatch-ratio ops inside counted loops where
+             * Python call/ufunc dispatch overhead exceeds guard cost. */
+            uint64_t elems = numpy_crossjit_domain_elements(&plan->stages[0].domain);
+            uint8_t op = plan->stages[0].semantic_op;
+            if (has_rctx && rctx.in_counted_loop && elems >= 256 &&
+                op != NUMPY_CROSSJIT_DOT && op != NUMPY_CROSSJIT_DOT_PUBLIC &&
+                op != NUMPY_CROSSJIT_MATMUL) {
+                v4_stage_admit = 1;
+            }
+        }
+    }
+    if (!v4_stage_admit && !numpy_crossjit_native_measured(plan->native_key) &&
             !(calibration && strcmp(calibration,"1")==0)) return PYJIT_PREPARE_UNPROFITABLE;
     plan->native_backend=2;
     crossjit_stats.native_plans_built++;
@@ -591,7 +616,7 @@ numpy_crossjit_invoke_stage(void *opaque, uint8_t i, uint16_t binding)
             if (!numpy_crossjit_native_loop(&stage->loop,&node,args,strides,fact->ndim,fact->dimensions,
                     data[stage->output],count,width)) goto done;
         }
-        else if (!numpy_crossjit_kernel_strided(&node,1,2,0,2,fact->typenum,args,
+        else if (!numpy_crossjit_kernel_simd(&node,1,2,0,2,fact->typenum,args,
                 strides,fact->ndim,fact->dimensions,data[stage->output],count)) goto done;
     }
     /* FPE is checked per original operation; original execution reports once. */

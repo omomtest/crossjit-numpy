@@ -12,6 +12,7 @@
 
 #include "generated_crossjit_kernels.h"
 #include "jit_kernel.h"
+#include "jit_simd.h"
 #include "numpy/npy_math.h"
 
 /* Preserve NumPy minimum/maximum operand selection, including asymmetric NaN
@@ -277,6 +278,75 @@ numpy_crossjit_kernel_strided(
         return cj_kernel_uint64(nodes, node_count, input_count, scalar_mask,
                                       output_slot, inputs, input_strides,
                                       ndim, dimensions, output, size);
+    }
+    return 0;
+}
+
+/* CrossJIT v4 explicit SIMD block-vectorized entry point (NEON / AVX2). */
+int
+numpy_crossjit_kernel_simd(
+    const NumpyCrossJitKernelNode *nodes, uint8_t node_count,
+    uint8_t input_count, uint16_t scalar_mask, uint8_t output_slot, int typenum,
+    const void *const *inputs,
+    const npy_intp input_strides[][NPY_MAXDIMS], uint8_t ndim,
+    const npy_intp *dimensions, void *output, npy_intp size)
+{
+    if (nodes == NULL || inputs == NULL || input_strides == NULL ||
+        (dimensions == NULL && ndim != 0) ||
+        (output == NULL && size != 0) ||
+        node_count == 0 ||
+        node_count > NUMPY_CROSSJIT_MAX_NODES || input_count == 0 ||
+        input_count > NUMPY_CROSSJIT_MAX_INPUTS ||
+        output_slot >= NUMPY_CROSSJIT_MAX_SLOTS) {
+        return 0;
+    }
+    if (typenum == NPY_DOUBLE) {
+        return cj_simd_nd_dispatch_f64(
+            nodes, node_count, input_count, output_slot,
+            inputs, input_strides, ndim, dimensions,
+            (double *)output, size);
+    }
+    if (typenum == NPY_FLOAT) {
+        return cj_simd_nd_dispatch_f32(
+            nodes, node_count, input_count, output_slot,
+            inputs, input_strides, ndim, dimensions,
+            (float *)output, size);
+    }
+    return numpy_crossjit_kernel_strided(
+        nodes, node_count, input_count, scalar_mask, output_slot, typenum,
+        inputs, input_strides, ndim, dimensions, output, size);
+}
+
+int
+numpy_crossjit_kernel_simd_strided_out(
+    const NumpyCrossJitKernelNode *nodes, uint8_t node_count,
+    uint8_t input_count, uint16_t scalar_mask, uint8_t output_slot, int typenum,
+    const void *const *inputs,
+    const npy_intp input_strides[][NPY_MAXDIMS], uint8_t ndim,
+    const npy_intp *dimensions, void *output,
+    const npy_intp *out_strides, npy_intp size)
+{
+    if (nodes == NULL || inputs == NULL || input_strides == NULL ||
+        (dimensions == NULL && ndim != 0) ||
+        (out_strides == NULL && ndim != 0) ||
+        (output == NULL && size != 0) ||
+        node_count == 0 ||
+        node_count > NUMPY_CROSSJIT_MAX_NODES || input_count == 0 ||
+        input_count > NUMPY_CROSSJIT_MAX_INPUTS ||
+        output_slot >= NUMPY_CROSSJIT_MAX_SLOTS) {
+        return 0;
+    }
+    if (typenum == NPY_DOUBLE) {
+        return cj_simd_nd_dispatch_strided_out_f64(
+            nodes, node_count, input_count, output_slot,
+            inputs, input_strides, ndim, dimensions,
+            (char *)output, out_strides, size);
+    }
+    if (typenum == NPY_FLOAT) {
+        return cj_simd_nd_dispatch_strided_out_f32(
+            nodes, node_count, input_count, output_slot,
+            inputs, input_strides, ndim, dimensions,
+            (char *)output, out_strides, size);
     }
     return 0;
 }
