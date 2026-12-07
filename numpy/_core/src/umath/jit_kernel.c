@@ -39,7 +39,7 @@ cj_select_row_cb(int typenum, npy_intp *elem_size_out)
 int
 numpy_crossjit_kernel_simd(
     const NumpyCrossJitKernelNode *nodes, uint8_t node_count,
-    uint8_t input_count, uint16_t scalar_mask, uint8_t output_slot, int typenum,
+    uint8_t input_count, uint32_t scalar_mask, uint8_t output_slot, int typenum,
     const void *const *inputs,
     const npy_intp input_strides[][NPY_MAXDIMS], uint8_t ndim,
     const npy_intp *dimensions, void *output, npy_intp size)
@@ -73,7 +73,7 @@ numpy_crossjit_kernel_simd(
 int
 numpy_crossjit_kernel_simd_strided_out(
     const NumpyCrossJitKernelNode *nodes, uint8_t node_count,
-    uint8_t input_count, uint16_t scalar_mask, uint8_t output_slot, int typenum,
+    uint8_t input_count, uint32_t scalar_mask, uint8_t output_slot, int typenum,
     const void *const *inputs,
     const npy_intp input_strides[][NPY_MAXDIMS], uint8_t ndim,
     const npy_intp *dimensions, void *output,

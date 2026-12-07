@@ -355,10 +355,10 @@ numpy_crossjit_build_stages(const PyJitRegionView *region, struct PyJitExecPlan 
         uint8_t slot = plan->stages[i].output;
         uint8_t lu = last_use[slot];
         if (lu < plan->stage_count) {
-            plan->stage_release_mask[lu] |= (UINT32_C(1) << slot);
+            plan->stage_release_mask[lu] |= (UINT64_C(1) << slot);
         }
         else {
-            plan->stage_release_mask[i] |= (UINT32_C(1) << slot);
+            plan->stage_release_mask[i] |= (UINT64_C(1) << slot);
         }
     }
     plan->reuse_final_loop = 0;
@@ -375,7 +375,7 @@ numpy_crossjit_build_stages(const PyJitRegionView *region, struct PyJitExecPlan 
             memcmp(prev->domain.strides, last->domain.strides,
                    last->domain.ndim * sizeof(npy_intp)) == 0) {
             plan->reuse_final_loop = 1;
-            plan->stage_release_mask[i] &= ~(UINT32_C(1) << prev->output);
+            plan->stage_release_mask[i] &= ~(UINT64_C(1) << prev->output);
         }
     }
     /* Analytical v4 admission for multi-stage / counted-loop macro-op regions. */
@@ -852,7 +852,7 @@ numpy_crossjit_invoke_stage(NumpyCrossJitStageContext *context, uint8_t i)
 }
 
 static void
-numpy_crossjit_release_stage_values(NumpyCrossJitStageContext *context, uint32_t mask)
+numpy_crossjit_release_stage_values(NumpyCrossJitStageContext *context, uint64_t mask)
 {
     while (mask) {
         uint8_t slot = (uint8_t)__builtin_ctz(mask);

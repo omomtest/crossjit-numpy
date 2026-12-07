@@ -2,7 +2,7 @@
 #define NUMPY_CORE_SRC_UMATH_JIT_KERNEL_H
 
 #include "numpy/arrayobject.h"
-#include "jit_ir.h"
+#include "cj_ir.h"
 
 #define NUMPY_CROSSJIT_MAX_NODES CJ_MAX_NODES
 #define NUMPY_CROSSJIT_MAX_INPUTS CJ_MAX_INPUTS
@@ -19,6 +19,8 @@ typedef CjPrimitiveOpcode NumpyCrossJitKernelOp;
 #define NUMPY_CROSSJIT_KERNEL_SQRT CJ_OP_SQRT
 #define NUMPY_CROSSJIT_KERNEL_SQUARE CJ_OP_SQUARE
 #define NUMPY_CROSSJIT_KERNEL_ABS CJ_OP_ABS
+#define NUMPY_CROSSJIT_KERNEL_EXP CJ_OP_EXP
+#define NUMPY_CROSSJIT_KERNEL_TANH CJ_OP_TANH
 typedef CjKernelNode NumpyCrossJitKernelNode;
 
 /* Unified N-D row iteration driver shared by Tier-A SIMD, Tier-B LLVM ORC,
@@ -93,7 +95,7 @@ cj_nd_iterate_rows(
 /* CrossJIT v4 Tier-A explicit SIMD block-vectorized DAG executor (NEON / AVX2). */
 int numpy_crossjit_kernel_simd(
     const NumpyCrossJitKernelNode *nodes, uint8_t node_count,
-    uint8_t input_count, uint16_t scalar_mask, uint8_t output_slot, int typenum,
+    uint8_t input_count, uint32_t scalar_mask, uint8_t output_slot, int typenum,
     const void *const *inputs,
     const npy_intp input_strides[][NPY_MAXDIMS], uint8_t ndim,
     const npy_intp *dimensions, void *output, npy_intp size);
@@ -101,7 +103,7 @@ int numpy_crossjit_kernel_simd(
 /* CrossJIT v4 Tier-A strided-output SIMD DAG executor for STORE_SUBSCR fusion. */
 int numpy_crossjit_kernel_simd_strided_out(
     const NumpyCrossJitKernelNode *nodes, uint8_t node_count,
-    uint8_t input_count, uint16_t scalar_mask, uint8_t output_slot, int typenum,
+    uint8_t input_count, uint32_t scalar_mask, uint8_t output_slot, int typenum,
     const void *const *inputs,
     const npy_intp input_strides[][NPY_MAXDIMS], uint8_t ndim,
     const npy_intp *dimensions, void *output,

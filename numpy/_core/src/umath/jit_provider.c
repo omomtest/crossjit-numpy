@@ -27,7 +27,7 @@
 #include "numpy/npy_math.h"
 #include "numpy/ufuncobject.h"
 #include "jit_kernel.h"
-#include "jit_llvm_orc.h"
+#include "cj_dispatch.h"
 #include "jit_provider.h"
 #include "jit_telemetry.h"
 #include "matmul.h"
@@ -118,15 +118,15 @@ struct PyJitGuardPlan {
     uint8_t staged;
     uint8_t shape_polymorphic;
     uint8_t alias_mask;
-    uint16_t scalar_mask;
-    uint16_t int_scalar_mask;
-    uint16_t double_scalar_mask;
-    uint16_t float_scalar_mask;
-    uint16_t numpy_int_scalar_mask;
-    uint16_t numpy_longlong_scalar_mask;
-    uint16_t constant_mask;
-    uint16_t builtin_ufunc_mask;
-    uint16_t const_scalar_mask; /* Opt 2: pinned scalar value (e.g. pow 2.0 / 0.5) */
+    uint32_t scalar_mask;
+    uint32_t int_scalar_mask;
+    uint32_t double_scalar_mask;
+    uint32_t float_scalar_mask;
+    uint32_t numpy_int_scalar_mask;
+    uint32_t numpy_longlong_scalar_mask;
+    uint32_t constant_mask;
+    uint32_t builtin_ufunc_mask;
+    uint32_t const_scalar_mask; /* Opt 2: pinned scalar value (e.g. pow 2.0 / 0.5) */
     double const_scalar_val[NUMPY_CROSSJIT_MAX_INPUTS];
     uint8_t constant_kinds[NUMPY_CROSSJIT_MAX_INPUTS];
     NumpyCrossJitArrayFact domain;
@@ -151,16 +151,6 @@ typedef struct {
     int unary_index;
 } NumpyCrossJitStage;
 
-#define CJ_TIERB_IC_SIZE 4
-
-typedef struct {
-    void *fn; /* CjTierBRowFn when is_2d==0, CjTierB2DFn when is_2d==1 */
-    uint16_t scalar_mask;
-    uint16_t contig_mask;
-    uint8_t out_contig;
-    uint8_t is_2d;
-} CjTierBICEntry;
-
 /* Lightweight execution plan (< 360 bytes for elementwise DAGs). */
 struct PyJitExecPlan {
     struct PyJitGuardPlan *guards; /* refcounted shared guard metadata */
@@ -171,14 +161,10 @@ struct PyJitExecPlan {
     uint8_t inplace_root;     /* Opt 1: final node writes directly into inputs[inplace_dst_slot] */
     uint8_t inplace_dst_slot;
     NumpyCrossJitKernelNode nodes[NUMPY_CROSSJIT_MAX_NODES];
-    /* Tier-B LLVM ORC 4-way polymorphic inline cache (P2.2 + Opt 4). */
-    uint32_t tierb_exec_count;
-    uint8_t tierb_state; /* 0=cold(Tier-A), 1=active(Tier-B), 2=disabled */
-    uint8_t tierb_ic_count;
-    uint8_t tierb_ic_next;
-    CjTierBICEntry tierb_ic[CJ_TIERB_IC_SIZE];
+    /* Shared Generator unified kernel dispatch table (Tier-A <-> Tier-B 1D/2D). */
+    CjDispatchTable dispatch;
     /* Macro-op stage schedule (allocated only when stage_count > 0). */
-    uint32_t stage_release_mask[NUMPY_CROSSJIT_MAX_NODES];
+    uint64_t stage_release_mask[NUMPY_CROSSJIT_MAX_NODES];
     NumpyCrossJitStage *stages;
 };
 
@@ -196,7 +182,23 @@ typedef enum {
     NUMPY_LOOP_PLAN_AFFINE_RECURRENCE = 2,
     NUMPY_LOOP_PLAN_SUBSCR_SINGLE_CONST = 3,
     NUMPY_LOOP_PLAN_SUBSCR_SINGLE_SRC = 4,
+    NUMPY_LOOP_PLAN_SLICE_AXPY = 5,
 } NumpyLoopPlanKind;
+
+typedef struct {
+    int8_t scale_extra_slot;
+    int8_t scalar_extra_slot;
+    uint8_t scalar_ndim;
+    PyJitAffineIndex scalar_idx[PYJIT_LOOP_MAX_DIMS];
+    int8_t scalar_inv_slot[PYJIT_LOOP_MAX_DIMS];
+    int8_t vec_extra_slot;
+    uint8_t vec_ndim;
+    PyJitLoopSliceDim vec_dims[PYJIT_LOOP_MAX_DIMS];
+    int8_t vec_idx_inv[PYJIT_LOOP_MAX_DIMS];
+    int8_t vec_start_inv[PYJIT_LOOP_MAX_DIMS];
+    int8_t vec_stop_inv[PYJIT_LOOP_MAX_DIMS];
+    int8_t vec_step_inv[PYJIT_LOOP_MAX_DIMS];
+} NumpyLoopAxpyTermPlan;
 
 struct PyJitLoopPlan {
     NumpyLoopPlanKind kind;
@@ -211,6 +213,15 @@ struct PyJitLoopPlan {
     CjTierBLoopRecFn orc_fn;
     uint8_t orc_dtype_kind;
     uint8_t orc_unit_contig;
+    /* NUMPY_LOOP_PLAN_SLICE_AXPY */
+    uint8_t dst_ndim;
+    PyJitLoopSliceDim dst_dims[PYJIT_LOOP_MAX_DIMS];
+    int8_t dst_idx_inv[PYJIT_LOOP_MAX_DIMS];
+    int8_t dst_start_inv[PYJIT_LOOP_MAX_DIMS];
+    int8_t dst_stop_inv[PYJIT_LOOP_MAX_DIMS];
+    int8_t dst_step_inv[PYJIT_LOOP_MAX_DIMS];
+    uint8_t axpy_term_count;
+    NumpyLoopAxpyTermPlan axpy_terms[PYJIT_LOOP_MAX_AXPY_TERMS];
 };
 
 static NumpyCrossJitState crossjit_state;
@@ -664,6 +675,18 @@ numpy_crossjit_kernel_op(uint64_t semantic_id, int typenum, uint8_t *kernel_op)
         case NUMPY_CROSSJIT_ABS:
             *kernel_op = NUMPY_CROSSJIT_KERNEL_ABS;
             return 1;
+        case NUMPY_CROSSJIT_EXP:
+            if (typenum == NPY_FLOAT || typenum == NPY_DOUBLE) {
+                *kernel_op = NUMPY_CROSSJIT_KERNEL_EXP;
+                return 1;
+            }
+            return 0;
+        case NUMPY_CROSSJIT_TANH:
+            if (typenum == NPY_FLOAT || typenum == NPY_DOUBLE) {
+                *kernel_op = NUMPY_CROSSJIT_KERNEL_TANH;
+                return 1;
+            }
+            return 0;
         default:
             return 0;
     }
@@ -702,31 +725,31 @@ numpy_crossjit_build_guards(const PyJitRegionView *region,
         PyObject *object = input == NULL ? NULL :
             PyJit_ValueGetObservedObject(input->value);
         if (object != NULL && PyFloat_CheckExact(object)) {
-            guards->scalar_mask |= (uint16_t)(1u << i);
+            guards->scalar_mask |= (1u << i);
             continue;
         }
         if (object != NULL && Py_TYPE(object) == &PyDoubleArrType_Type) {
-            guards->scalar_mask |= (uint16_t)(1u << i);
-            guards->double_scalar_mask |= (uint16_t)(1u << i);
+            guards->scalar_mask |= (1u << i);
+            guards->double_scalar_mask |= (1u << i);
             continue;
         }
         if (object != NULL && Py_TYPE(object) == &PyFloatArrType_Type) {
-            guards->scalar_mask |= (uint16_t)(1u << i);
-            guards->float_scalar_mask |= (uint16_t)(1u << i);
+            guards->scalar_mask |= (1u << i);
+            guards->float_scalar_mask |= (1u << i);
             continue;
         }
         int i64_cls = object != NULL ? numpy_crossjit_int64_class(object) : 0;
         if (i64_cls != 0) {
-            guards->scalar_mask |= (uint16_t)(1u << i);
-            guards->numpy_int_scalar_mask |= (uint16_t)(1u << i);
+            guards->scalar_mask |= (1u << i);
+            guards->numpy_int_scalar_mask |= (1u << i);
             if (i64_cls == 2) {
-                guards->numpy_longlong_scalar_mask |= (uint16_t)(1u << i);
+                guards->numpy_longlong_scalar_mask |= (1u << i);
             }
             continue;
         }
         if (object != NULL && PyLong_CheckExact(object)) {
-            guards->scalar_mask |= (uint16_t)(1u << i);
-            guards->int_scalar_mask |= (uint16_t)(1u << i);
+            guards->scalar_mask |= (1u << i);
+            guards->int_scalar_mask |= (1u << i);
             (void)PyLong_AsLongLong(object);
             if (PyErr_Occurred()) {
                 PyErr_Clear();
@@ -912,133 +935,73 @@ cj_typenum_to_dtype_kind(int typenum, npy_intp *elem_bytes_out)
     return -1;
 }
 
+/* Tier-A explicit SIMD baseline adapters conforming to CjKernelFn. */
 static int
-cj_tierb_row_cb(
-    const void *const *row_inputs, const npy_intp *inner_strides,
-    char *dst_row, npy_intp out_inner_stride, npy_intp inner_size, void *vctx)
+numpy_tiera_simd_strided_kernel(const CjKernelExecCtx *ctx)
 {
-    CjTierBRowFn row_fn = (CjTierBRowFn)vctx;
-    row_fn(row_inputs, (const intptr_t *)inner_strides, dst_row,
-           (intptr_t)out_inner_stride, (intptr_t)inner_size);
-    return 1;
-}
-
-static inline void
-cj_tierb_invoke(
-    void *fn, uint8_t is_2d, uint8_t input_count,
-    const void *const *inputs, const npy_intp input_strides[][NPY_MAXDIMS],
-    uint8_t ndim, const npy_intp *dimensions,
-    char *out, const npy_intp *out_strides, npy_intp size)
-{
-    if (is_2d && ndim == 2) {
-        intptr_t in_st[NUMPY_CROSSJIT_MAX_INPUTS];
-        intptr_t out_st[NUMPY_CROSSJIT_MAX_INPUTS];
-        for (uint8_t i = 0; i < input_count; i++) {
-            out_st[i] = (intptr_t)input_strides[i][0];
-            in_st[i] = (intptr_t)input_strides[i][1];
-        }
-        ((CjTierB2DFn)fn)(
-            inputs, in_st, out_st, out,
-            (intptr_t)out_strides[1], (intptr_t)out_strides[0],
-            (intptr_t)dimensions[0], (intptr_t)dimensions[1]);
-    }
-    else {
-        cj_nd_iterate_rows(
-            input_count, inputs, input_strides, ndim, dimensions,
-            out, out_strides, size, cj_tierb_row_cb, fn);
-    }
+    int typenum = (int)(intptr_t)ctx->user_data;
+    return numpy_crossjit_kernel_simd_strided_out(
+        ctx->nodes, ctx->node_count, ctx->input_count,
+        ctx->scalar_mask, ctx->output_slot, typenum,
+        ctx->inputs, (const npy_intp (*)[NPY_MAXDIMS])ctx->input_strides,
+        ctx->ndim, (const npy_intp *)ctx->dimensions,
+        (char *)ctx->out, (const npy_intp *)ctx->out_strides,
+        (npy_intp)ctx->size);
 }
 
 static int
-numpy_crossjit_try_tierb(
+numpy_tiera_simd_contig_kernel(const CjKernelExecCtx *ctx)
+{
+    int typenum = (int)(intptr_t)ctx->user_data;
+    return numpy_crossjit_kernel_simd(
+        ctx->nodes, ctx->node_count, ctx->input_count,
+        ctx->scalar_mask, ctx->output_slot, typenum,
+        ctx->inputs, (const npy_intp (*)[NPY_MAXDIMS])ctx->input_strides,
+        ctx->ndim, (const npy_intp *)ctx->dimensions,
+        ctx->out, (npy_intp)ctx->size);
+}
+
+static int
+numpy_crossjit_dispatch_kernel(
     struct PyJitExecPlan *plan, int typenum,
     const void *const *inputs,
     const npy_intp input_strides[][NPY_MAXDIMS], uint8_t ndim,
     const npy_intp *dimensions, char *out,
-    const npy_intp *out_strides, npy_intp size)
+    const npy_intp *out_strides, npy_intp size,
+    int out_is_contig_fast)
 {
-    if (plan->tierb_state == 2) {
-        return 0;
-    }
     npy_intp elem_bytes = 0;
     int dtype_kind = cj_typenum_to_dtype_kind(typenum, &elem_bytes);
-    if (dtype_kind < 0) {
-        return 0;
-    }
     const struct PyJitGuardPlan *guards = plan->guards;
-    int inner_axis = ndim > 0 ? (int)ndim - 1 : 0;
-    uint16_t cur_scalar_mask = 0;
-    uint16_t cur_contig_mask = 0;
-    for (uint8_t in = 0; in < guards->input_count; in++) {
-        npy_intp st = ndim > 0 ? input_strides[in][inner_axis] : 0;
-        if (st == 0) {
-            cur_scalar_mask |= (uint16_t)(1u << in);
-        }
-        else if (st == elem_bytes) {
-            cur_contig_mask |= (uint16_t)(1u << in);
-        }
+    CjKernelFn baseline_fn = out_is_contig_fast ?
+        numpy_tiera_simd_contig_kernel : numpy_tiera_simd_strided_kernel;
+    CjKernelExecCtx ctx = {
+        .nodes = plan->nodes,
+        .node_count = plan->node_count,
+        .input_count = guards->input_count,
+        .scalar_mask = guards->scalar_mask,
+        .output_slot = plan->output_slot,
+        .dtype_kind = dtype_kind >= 0 ? (uint8_t)dtype_kind : 0,
+        .elem_bytes = (intptr_t)elem_bytes,
+        .inputs = inputs,
+        .input_strides = (const intptr_t *)&input_strides[0][0],
+        .stride_row_len = NPY_MAXDIMS,
+        .ndim = ndim,
+        .dimensions = (const intptr_t *)dimensions,
+        .out = out,
+        .out_strides = (const intptr_t *)out_strides,
+        .size = (intptr_t)size,
+        .backend_fn = NULL,
+        .user_data = (void *)(intptr_t)typenum,
+    };
+    if (dtype_kind < 0) {
+        return baseline_fn(&ctx);
     }
-    uint8_t cur_out_contig = (ndim == 0 || out_strides[inner_axis] == elem_bytes) ? 1 : 0;
-    uint8_t want_2d = (ndim == 2 && g_tierb_compile_2d != NULL) ? 1 : 0;
-
-    /* P2.2 + Opt 4: 4-way polymorphic inline cache lookup (1D and 2D). */
-    if (plan->tierb_state == 1) {
-        for (uint8_t slot = 0; slot < plan->tierb_ic_count; slot++) {
-            const CjTierBICEntry *e = &plan->tierb_ic[slot];
-            if (e->scalar_mask == cur_scalar_mask &&
-                e->contig_mask == cur_contig_mask &&
-                e->out_contig == cur_out_contig &&
-                e->is_2d == want_2d) {
-                cj_tierb_invoke(e->fn, e->is_2d, guards->input_count,
-                                inputs, input_strides, ndim, dimensions,
-                                out, out_strides, size);
-                crossjit_stats.v4_tierb_exec_hit++;
-                return 1;
-            }
-        }
-    }
-    else if (++plan->tierb_exec_count < 8) {
-        return 0;
-    }
-    if (!numpy_crossjit_tierb_ensure_loaded()) {
-        plan->tierb_state = 2;
-        return 0;
-    }
-    want_2d = (ndim == 2 && g_tierb_compile_2d != NULL) ? 1 : 0;
-    CjTierBKernelKey key;
-    memset(&key, 0, sizeof(key));
-    memcpy(key.nodes, plan->nodes, (size_t)plan->node_count * sizeof(key.nodes[0]));
-    key.node_count = plan->node_count;
-    key.input_count = guards->input_count;
-    key.output_slot = plan->output_slot;
-    key.dtype_kind = (uint8_t)dtype_kind;
-    key.scalar_mask = cur_scalar_mask;
-    key.contig_input_mask = cur_contig_mask;
-    key.out_is_contig = cur_out_contig;
-    key.is_2d = want_2d;
-    void *fn = want_2d ? (void *)g_tierb_compile_2d(&key) : (void *)g_tierb_compile(&key);
-    if (fn == NULL) {
-        if (plan->tierb_ic_count == 0) {
-            plan->tierb_state = 2;
-        }
-        return 0;
-    }
-    uint8_t slot = plan->tierb_ic_next % CJ_TIERB_IC_SIZE;
-    plan->tierb_ic_next++;
-    if (plan->tierb_ic_count < CJ_TIERB_IC_SIZE) {
-        plan->tierb_ic_count++;
-    }
-    plan->tierb_ic[slot].fn = fn;
-    plan->tierb_ic[slot].scalar_mask = cur_scalar_mask;
-    plan->tierb_ic[slot].contig_mask = cur_contig_mask;
-    plan->tierb_ic[slot].out_contig = cur_out_contig;
-    plan->tierb_ic[slot].is_2d = want_2d;
-    plan->tierb_state = 1;
-    cj_tierb_invoke(fn, want_2d, guards->input_count,
-                    inputs, input_strides, ndim, dimensions,
-                    out, out_strides, size);
-    crossjit_stats.v4_tierb_exec_hit++;
-    return 1;
+    return cj_dispatch_execute(
+        &plan->dispatch, &ctx, baseline_fn,
+        numpy_crossjit_tierb_ensure_loaded,
+        g_tierb_compile, g_tierb_compile_2d,
+        &crossjit_stats.v4_tierb_exec_hit);
 }
 
 #include "jit_native_stages.h"
@@ -1166,13 +1129,13 @@ numpy_crossjit_build_exec(const PyJitRegionView *region,
             }
             if (pval == 2.0) {
                 lowered->op = NUMPY_CROSSJIT_KERNEL_SQUARE;
-                guards->const_scalar_mask |= (uint16_t)(1u << right);
+                guards->const_scalar_mask |= (1u << right);
                 guards->const_scalar_val[right] = 2.0;
                 right = left;
             }
             else if (pval == 0.5 && (typenum == NPY_FLOAT || typenum == NPY_DOUBLE)) {
                 lowered->op = NUMPY_CROSSJIT_KERNEL_SQRT;
-                guards->const_scalar_mask |= (uint16_t)(1u << right);
+                guards->const_scalar_mask |= (1u << right);
                 guards->const_scalar_val[right] = 0.5;
                 right = left;
             }
@@ -1434,8 +1397,17 @@ numpy_crossjit_run_guards_ex(PyJitGuardPlan *opaque, PyObject *const *inputs,
                 return numpy_crossjit_record_guard(PYJIT_RESULT_MISS, started);
             }
             if (plan->const_scalar_mask & (1u << i)) {
-                double cv = (plan->int_scalar_mask & (1u << i)) ?
-                    PyLong_AsDouble(inputs[i]) : PyFloat_AS_DOUBLE(inputs[i]);
+                double cv;
+                if (plan->int_scalar_mask & (1u << i)) {
+                    cv = PyLong_AsDouble(inputs[i]);
+                    if (cv == -1.0 && PyErr_Occurred()) {
+                        PyErr_Clear();
+                        return numpy_crossjit_record_guard(PYJIT_RESULT_MISS, started);
+                    }
+                }
+                else {
+                    cv = PyFloat_AS_DOUBLE(inputs[i]);
+                }
                 if (cv != plan->const_scalar_val[i]) {
                     return numpy_crossjit_record_guard(PYJIT_RESULT_MISS, started);
                 }
@@ -1526,6 +1498,61 @@ numpy_crossjit_record_exec(PyJitResult status, uint64_t started,
     return status;
 }
 
+static void
+numpy_crossjit_copy_contiguous_to_strided(
+    char *dst_ptr, int dst_ndim, const npy_intp *dst_dims,
+    const npy_intp *dst_strides, const char *src_ptr,
+    npy_intp itemsize, npy_intp total_size)
+{
+    if (total_size <= 0) {
+        return;
+    }
+    if (dst_ndim <= 1) {
+        npy_intp st = dst_ndim == 1 ? dst_strides[0] : itemsize;
+        if (st == itemsize) {
+            memcpy(dst_ptr, src_ptr, (size_t)total_size * (size_t)itemsize);
+        }
+        else {
+            for (npy_intp k = 0; k < total_size; k++) {
+                memcpy(dst_ptr + k * st, src_ptr + k * itemsize, (size_t)itemsize);
+            }
+        }
+        return;
+    }
+    int inner = dst_ndim - 1;
+    npy_intp inner_len = dst_dims[inner];
+    npy_intp inner_st = dst_strides[inner];
+    npy_intp coords[NPY_MAXDIMS] = {0};
+    const char *sp = src_ptr;
+    for (;;) {
+        char *dp = dst_ptr;
+        for (int d = 0; d < inner; d++) {
+            dp += coords[d] * dst_strides[d];
+        }
+        if (inner_st == itemsize) {
+            memcpy(dp, sp, (size_t)inner_len * (size_t)itemsize);
+        }
+        else {
+            for (npy_intp k = 0; k < inner_len; k++) {
+                memcpy(dp + k * inner_st, sp + k * itemsize, (size_t)itemsize);
+            }
+        }
+        sp += inner_len * itemsize;
+        int axis = inner - 1;
+        while (axis >= 0) {
+            coords[axis]++;
+            if (coords[axis] < dst_dims[axis]) {
+                break;
+            }
+            coords[axis] = 0;
+            axis--;
+        }
+        if (axis < 0) {
+            break;
+        }
+    }
+}
+
 static int
 numpy_crossjit_store_alias_check(
     const char *dst_ptr, int dst_ndim, const npy_intp *dst_dims,
@@ -1606,6 +1633,7 @@ numpy_crossjit_execute_validated_ex(PyJitExecPlan *opaque, PyObject *const *inpu
         npy_int64 scalar_int[NUMPY_CROSSJIT_MAX_INPUTS];
         npy_int32 scalar_int32[NUMPY_CROSSJIT_MAX_INPUTS];
         int linear_domain = (PyArray_IS_C_CONTIGUOUS(dst_arr) || fact->ndim == 1) ? 1 : 0;
+        int alias_overlap = 0;
         for (uint8_t i = 0; i < guards->input_count; i++) {
             if (guards->scalar_mask & (1u << i)) {
                 if (!floating) {
@@ -1650,7 +1678,7 @@ numpy_crossjit_execute_validated_ex(PyJitExecPlan *opaque, PyObject *const *inpu
                 if (i != plan->inplace_dst_slot &&
                     !numpy_crossjit_store_alias_check(
                         dst_bytes, fact->ndim, exec_dims, dst_strides, itemsize, array)) {
-                    return numpy_crossjit_record_exec(PYJIT_RESULT_MISS, started, 0, 0);
+                    alias_overlap = 1;
                 }
                 data[i] = PyArray_DATA(array);
                 int same_domain = PyArray_NDIM(array) == fact->ndim &&
@@ -1690,25 +1718,38 @@ numpy_crossjit_execute_validated_ex(PyJitExecPlan *opaque, PyObject *const *inpu
             eff_dims = &total_size;
             eff_out_strides = &linear_out_stride;
         }
+        char stack_scratch[4096];
+        char *heap_scratch = NULL;
+        char *write_ptr = PyArray_BYTES(dst_arr);
+        npy_intp scratch_strides[NPY_MAXDIMS];
+        if (alias_overlap && total_size > 0) {
+            size_t total_bytes = (size_t)total_size * (size_t)itemsize;
+            if (total_bytes <= sizeof(stack_scratch)) {
+                write_ptr = stack_scratch;
+            }
+            else {
+                heap_scratch = (char *)PyMem_Malloc(total_bytes);
+                if (heap_scratch == NULL) {
+                    return numpy_crossjit_record_exec(PYJIT_RESULT_MISS, started, 0, 0);
+                }
+                write_ptr = heap_scratch;
+            }
+            npy_intp st = itemsize;
+            for (int d = (int)eff_ndim - 1; d >= 0; d--) {
+                scratch_strides[d] = st;
+                st *= eff_dims[d];
+            }
+            eff_out_strides = scratch_strides;
+        }
         char fp_barrier;
         if (floating) {
             npy_clear_floatstatus_barrier(&fp_barrier);
         }
         uint64_t kernel_started = numpy_crossjit_clock_ns();
-        int ok = 0;
-        if (numpy_crossjit_try_tierb(
-                plan, fact->typenum, data, input_strides,
-                eff_ndim, eff_dims, PyArray_BYTES(dst_arr),
-                eff_out_strides, total_size)) {
-            ok = 1;
-        }
-        else {
-            ok = numpy_crossjit_kernel_simd_strided_out(
-                plan->nodes, plan->node_count, guards->input_count,
-                guards->scalar_mask, plan->output_slot, fact->typenum,
-                data, input_strides, eff_ndim, eff_dims,
-                PyArray_BYTES(dst_arr), eff_out_strides, total_size);
-        }
+        int ok = numpy_crossjit_dispatch_kernel(
+            plan, fact->typenum, data, input_strides,
+            eff_ndim, eff_dims, write_ptr,
+            eff_out_strides, total_size, 0);
         if (kernel_started != 0) {
             uint64_t kernel_ended = numpy_crossjit_clock_ns();
             if (kernel_ended >= kernel_started) {
@@ -1716,9 +1757,22 @@ numpy_crossjit_execute_validated_ex(PyJitExecPlan *opaque, PyObject *const *inpu
             }
         }
         if (!ok) {
+            PyMem_Free(heap_scratch);
             return numpy_crossjit_record_exec(PYJIT_RESULT_MISS, started, 0, kernel_ns);
         }
         int fpe = floating ? npy_get_floatstatus_barrier(&fp_barrier) : 0;
+        if (alias_overlap && total_size > 0) {
+            if (PyArray_IS_C_CONTIGUOUS(dst_arr)) {
+                memcpy(PyArray_BYTES(dst_arr), write_ptr,
+                       (size_t)total_size * (size_t)itemsize);
+            }
+            else {
+                numpy_crossjit_copy_contiguous_to_strided(
+                    PyArray_BYTES(dst_arr), fact->ndim, exec_dims, dst_strides,
+                    write_ptr, itemsize, total_size);
+            }
+            PyMem_Free(heap_scratch);
+        }
         if (fpe != 0 && (errmask & 0x249) != 0) {
             if (PyErr_WarnEx(PyExc_RuntimeWarning,
                              "floating point exception encountered in in-place operation",
@@ -1844,23 +1898,12 @@ numpy_crossjit_execute_validated_ex(PyJitExecPlan *opaque, PyObject *const *inpu
             out_strides_contig[axis] = PyArray_STRIDE(output, axis);
         }
     }
-    int ok = 0;
-    if (numpy_crossjit_try_tierb(
-            plan, fact->typenum, data, input_strides,
-            eff_ndim, eff_dims, PyArray_BYTES(output),
-            out_strides_contig, PyArray_SIZE(output))) {
-        ok = 1;
+    int ok = numpy_crossjit_dispatch_kernel(
+        plan, fact->typenum, data, input_strides,
+        eff_ndim, eff_dims, PyArray_BYTES(output),
+        out_strides_contig, PyArray_SIZE(output), 1);
+    if (ok) {
         crossjit_stats.v4_simd_exec_hit++;
-    }
-    else {
-        ok = numpy_crossjit_kernel_simd(
-            plan->nodes, plan->node_count, guards->input_count,
-            guards->scalar_mask, plan->output_slot, fact->typenum,
-            data, input_strides, eff_ndim, eff_dims,
-            PyArray_DATA(output), PyArray_SIZE(output));
-        if (ok) {
-            crossjit_stats.v4_simd_exec_hit++;
-        }
     }
     if (kernel_started != 0) {
         uint64_t kernel_ended = numpy_crossjit_clock_ns();
@@ -1989,6 +2032,85 @@ cj_strided_copy_row_cb(
     return 1;
 }
 
+static PyObject *
+numpy_crossjit_resolve_subscript(const PyJitStoreTarget *target)
+{
+    if (target == NULL || target->struct_size < sizeof(*target) ||
+        target->container == NULL ||
+        !PyArray_CheckExact(target->container)) {
+        return NULL;
+    }
+    PyArrayObject *src_arr = (PyArrayObject *)target->container;
+    if (target->ndim == 0 || target->ndim > PyArray_NDIM(src_arr)) {
+        return NULL;
+    }
+    char *ptr = PyArray_BYTES(src_arr);
+    int out_ndim = 0;
+    npy_intp out_dims[NPY_MAXDIMS];
+    npy_intp out_strides[NPY_MAXDIMS];
+    for (uint8_t d = 0; d < target->ndim; d++) {
+        npy_intp dim_len = PyArray_DIM(src_arr, d);
+        npy_intp dim_stride = PyArray_STRIDE(src_arr, d);
+        const PyJitSubscriptDim *sd = &target->dims[d];
+        if (sd->kind == PYJIT_SUBSCR_INDEX) {
+            Py_ssize_t idx = sd->index;
+            if (idx < 0) {
+                idx += dim_len;
+            }
+            if (idx < 0 || idx >= dim_len) {
+                return NULL;
+            }
+            ptr += idx * dim_stride;
+        }
+        else {
+            Py_ssize_t step = sd->has_step ? sd->step : 1;
+            if (step == 0) {
+                return NULL;
+            }
+            Py_ssize_t start, stop;
+            if (step > 0) {
+                start = sd->has_start ? sd->start : 0;
+                stop = sd->has_stop ? sd->stop : dim_len;
+            }
+            else {
+                start = sd->has_start ? sd->start : dim_len - 1;
+                stop = sd->has_stop ? sd->stop : -dim_len - 1;
+            }
+            Py_ssize_t slen = PySlice_AdjustIndices(dim_len, &start, &stop, step);
+            if (slen > 0) {
+                ptr += start * dim_stride;
+            }
+            out_dims[out_ndim] = slen;
+            out_strides[out_ndim] = dim_stride * step;
+            out_ndim++;
+        }
+    }
+    for (int d = target->ndim; d < PyArray_NDIM(src_arr); d++) {
+        out_dims[out_ndim] = PyArray_DIM(src_arr, d);
+        out_strides[out_ndim] = PyArray_STRIDE(src_arr, d);
+        out_ndim++;
+    }
+    if (out_ndim == 0) {
+        return PyArray_ToScalar(ptr, src_arr);
+    }
+    PyArray_Descr *descr = PyArray_DESCR(src_arr);
+    Py_INCREF(descr);
+    PyObject *view = PyArray_NewFromDescr(
+        &PyArray_Type, descr, out_ndim, out_dims, out_strides,
+        ptr, PyArray_FLAGS(src_arr) & NPY_ARRAY_WRITEABLE, NULL);
+    if (view == NULL) {
+        PyErr_Clear();
+        return NULL;
+    }
+    Py_INCREF(src_arr);
+    if (PyArray_SetBaseObject((PyArrayObject *)view, (PyObject *)src_arr) < 0) {
+        PyErr_Clear();
+        Py_DECREF(view);
+        return NULL;
+    }
+    return view;
+}
+
 static PyJitResult
 numpy_crossjit_run_store_region(
     PyJitGuardPlan *guards_opaque, PyJitExecPlan *opaque,
@@ -2005,7 +2127,9 @@ numpy_crossjit_run_store_region(
     uint64_t started = numpy_crossjit_clock_ns();
     uint64_t kernel_ns = 0;
     struct PyJitExecPlan *plan = (struct PyJitExecPlan *)opaque;
-    if (plan == NULL || target == NULL || target->container == NULL ||
+    if (plan == NULL || target == NULL ||
+        target->struct_size < sizeof(*target) ||
+        target->container == NULL ||
         !PyArray_CheckExact(target->container)) {
         return numpy_crossjit_record_exec(PYJIT_RESULT_MISS, started, 0, 0);
     }
@@ -2149,12 +2273,13 @@ numpy_crossjit_run_store_region(
         return numpy_crossjit_record_exec(PYJIT_RESULT_MISS, started, 0, 0);
     }
     npy_intp itemsize = PyArray_ITEMSIZE(dst_arr);
+    int alias_overlap = 0;
     for (uint8_t i = 0; i < guards->input_count; i++) {
         if (guards->scalar_mask & (1u << i)) continue;
         int rel = numpy_crossjit_store_alias_check(
             dst_ptr, dst_ndim, dst_dims, dst_strides, itemsize, (PyArrayObject *)inputs[i]);
         if (rel == 0 || (rel == 2 && errmask != 0)) {
-            return numpy_crossjit_record_exec(PYJIT_RESULT_MISS, started, 0, 0);
+            alias_overlap = 1;
         }
     }
     const void *data[NUMPY_CROSSJIT_MAX_INPUTS];
@@ -2237,22 +2362,35 @@ numpy_crossjit_run_store_region(
         eff_dims = &total_size;
         eff_out_strides = &linear_out_stride;
     }
+    char stack_scratch[4096];
+    char *heap_scratch = NULL;
+    char *write_ptr = dst_ptr;
+    npy_intp scratch_strides[NPY_MAXDIMS];
+    if (alias_overlap && total_size > 0) {
+        size_t total_bytes = (size_t)total_size * (size_t)itemsize;
+        if (total_bytes <= sizeof(stack_scratch)) {
+            write_ptr = stack_scratch;
+        }
+        else {
+            heap_scratch = (char *)PyMem_Malloc(total_bytes);
+            if (heap_scratch == NULL) {
+                return numpy_crossjit_record_exec(PYJIT_RESULT_MISS, started, 0, 0);
+            }
+            write_ptr = heap_scratch;
+        }
+        npy_intp st = itemsize;
+        for (int d = (int)eff_ndim - 1; d >= 0; d--) {
+            scratch_strides[d] = st;
+            st *= eff_dims[d];
+        }
+        eff_out_strides = scratch_strides;
+    }
     char fp_barrier;
     npy_clear_floatstatus_barrier(&fp_barrier);
     uint64_t kernel_started = numpy_crossjit_clock_ns();
-    int ok = 0;
-    if (numpy_crossjit_try_tierb(
-            plan, fact->typenum, data, input_strides,
-            eff_ndim, eff_dims, dst_ptr, eff_out_strides, total_size)) {
-        ok = 1;
-    }
-    else {
-        ok = numpy_crossjit_kernel_simd_strided_out(
-            plan->nodes, plan->node_count, guards->input_count,
-            guards->scalar_mask, plan->output_slot, fact->typenum,
-            data, input_strides, eff_ndim, eff_dims,
-            dst_ptr, eff_out_strides, total_size);
-    }
+    int ok = numpy_crossjit_dispatch_kernel(
+        plan, fact->typenum, data, input_strides,
+        eff_ndim, eff_dims, write_ptr, eff_out_strides, total_size, 0);
     if (kernel_started != 0) {
         uint64_t kernel_ended = numpy_crossjit_clock_ns();
         if (kernel_ended >= kernel_started) {
@@ -2261,11 +2399,65 @@ numpy_crossjit_run_store_region(
     }
     int fpe = npy_get_floatstatus_barrier(&fp_barrier);
     if (!ok || fpe != 0) {
+        PyMem_Free(heap_scratch);
         return numpy_crossjit_record_exec(PYJIT_RESULT_MISS, started, 0, kernel_ns);
+    }
+    if (alias_overlap && total_size > 0) {
+        int dst_c = 1;
+        npy_intp expect_st = itemsize;
+        for (int d = dst_ndim - 1; d >= 0; d--) {
+            if (dst_dims[d] > 1 && dst_strides[d] != expect_st) {
+                dst_c = 0;
+                break;
+            }
+            expect_st *= dst_dims[d];
+        }
+        if (dst_c) {
+            memcpy(dst_ptr, write_ptr, (size_t)total_size * (size_t)itemsize);
+        }
+        else {
+            numpy_crossjit_copy_contiguous_to_strided(
+                dst_ptr, dst_ndim, dst_dims, dst_strides,
+                write_ptr, itemsize, total_size);
+        }
+        PyMem_Free(heap_scratch);
     }
     crossjit_stats.v4_store_fused_exec_hit++;
     crossjit_stats.v4_simd_exec_hit++;
     return numpy_crossjit_record_exec(PYJIT_RESULT_HIT, started, 0, kernel_ns);
+}
+
+/* Unified ABI v6 region execution entry point.
+ * Routes unguarded, guarded, and store-fused region execution through one
+ * Provider callback while delegating kernel selection to cj_dispatch_execute. */
+static PyJitResult
+numpy_crossjit_execute_region(PyJitExecPlan *plan, const PyJitExecArgs *args)
+{
+    if (args == NULL || args->struct_size < sizeof(*args)) {
+        return PYJIT_RESULT_MISS;
+    }
+    if (args->store_target != NULL) {
+        if (args->guard_status == NULL) {
+            return PYJIT_RESULT_MISS;
+        }
+        return numpy_crossjit_run_store_region(
+            args->guards, plan, args->inputs, args->input_count,
+            args->store_target, args->guard_status);
+    }
+    if (args->result == NULL) {
+        return PYJIT_RESULT_MISS;
+    }
+    if (args->guards != NULL) {
+        if (args->guard_status == NULL) {
+            *args->result = NULL;
+            return PYJIT_RESULT_MISS;
+        }
+        return numpy_crossjit_run_guarded_region(
+            args->guards, plan, args->inputs, args->input_count,
+            args->guard_status, args->result);
+    }
+    return numpy_crossjit_run_region(
+        plan, args->inputs, args->input_count, args->result);
 }
 
 /* =========================================================================
@@ -2284,14 +2476,76 @@ numpy_loop_find_inv_slot(const PyJitLoopDesc *desc, int16_t local)
     return -1;
 }
 
+static int8_t
+numpy_loop_find_extra_slot(const PyJitLoopDesc *desc, int16_t local)
+{
+    if (local < 0) return -1;
+    for (uint8_t k = 0; k < desc->extra_local_count; k++) {
+        if (desc->extra_locals[k] == local) {
+            return (int8_t)k;
+        }
+    }
+    return -1;
+}
+
 static PyJitResult
 numpy_crossjit_prepare_counted_loop(const PyJitLoopDesc *desc,
                                     PyObject *container,
                                     PyJitLoopPlan **out_plan)
 {
     *out_plan = NULL;
-    if (desc == NULL || container == NULL || !PyArray_CheckExact(container)) {
+    if (desc == NULL || desc->struct_size < sizeof(*desc) ||
+        container == NULL || !PyArray_CheckExact(container)) {
         return PYJIT_RESULT_MISS;
+    }
+    /* Pattern 0: dst[slice] += sum_t (scale * S[idx(iv)] * V[slice, iv]) */
+    if (desc->stmt_count == 1 &&
+        desc->stmts[0].kind == PYJIT_LOOP_STMT_SLICE_AXPY &&
+        desc->stmts[0].binary_op == NB_INPLACE_ADD &&
+        desc->slice_axpy.term_count >= 1 &&
+        desc->slice_axpy.term_count <= PYJIT_LOOP_MAX_AXPY_TERMS) {
+        const PyJitLoopSliceAxpy *sa = &desc->slice_axpy;
+        struct PyJitLoopPlan *lp = PyMem_Calloc(1, sizeof(*lp));
+        if (lp == NULL) {
+            PyErr_NoMemory();
+            return PYJIT_RESULT_ERROR;
+        }
+        lp->kind = NUMPY_LOOP_PLAN_SLICE_AXPY;
+        lp->dst_ndim = sa->dst_ndim;
+        for (uint8_t d = 0; d < sa->dst_ndim; d++) {
+            lp->dst_dims[d] = sa->dst_dims[d];
+            lp->dst_idx_inv[d] = numpy_loop_find_inv_slot(desc, sa->dst_dims[d].index.local);
+            lp->dst_start_inv[d] = numpy_loop_find_inv_slot(desc, sa->dst_dims[d].start.local);
+            lp->dst_stop_inv[d] = numpy_loop_find_inv_slot(desc, sa->dst_dims[d].stop.local);
+            lp->dst_step_inv[d] = numpy_loop_find_inv_slot(desc, sa->dst_dims[d].step.local);
+        }
+        lp->axpy_term_count = sa->term_count;
+        for (uint8_t t = 0; t < sa->term_count; t++) {
+            const PyJitLoopAxpyTerm *st = &sa->terms[t];
+            NumpyLoopAxpyTermPlan *lt = &lp->axpy_terms[t];
+            lt->scale_extra_slot = numpy_loop_find_extra_slot(desc, st->scale_local);
+            lt->scalar_extra_slot = numpy_loop_find_extra_slot(desc, st->scalar_arr_local);
+            lt->scalar_ndim = st->scalar_ndim;
+            for (uint8_t d = 0; d < st->scalar_ndim; d++) {
+                lt->scalar_idx[d] = st->scalar_idx[d];
+                lt->scalar_inv_slot[d] = numpy_loop_find_inv_slot(desc, st->scalar_idx[d].local);
+            }
+            lt->vec_extra_slot = numpy_loop_find_extra_slot(desc, st->vec_arr_local);
+            if (lt->vec_extra_slot < 0) {
+                PyMem_Free(lp);
+                return PYJIT_RESULT_MISS;
+            }
+            lt->vec_ndim = st->vec_ndim;
+            for (uint8_t d = 0; d < st->vec_ndim; d++) {
+                lt->vec_dims[d] = st->vec_dims[d];
+                lt->vec_idx_inv[d] = numpy_loop_find_inv_slot(desc, st->vec_dims[d].index.local);
+                lt->vec_start_inv[d] = numpy_loop_find_inv_slot(desc, st->vec_dims[d].start.local);
+                lt->vec_stop_inv[d] = numpy_loop_find_inv_slot(desc, st->vec_dims[d].stop.local);
+                lt->vec_step_inv[d] = numpy_loop_find_inv_slot(desc, st->vec_dims[d].step.local);
+            }
+        }
+        *out_plan = (PyJitLoopPlan *)lp;
+        return PYJIT_RESULT_HIT;
     }
     /* Pattern 1: acc += fn(arr[idx...]) or acc += arr[idx...] */
     if (desc->stmt_count == 1 &&
@@ -2452,12 +2706,79 @@ numpy_crossjit_prepare_counted_loop(const PyJitLoopDesc *desc,
     return PYJIT_RESULT_MISS;
 }
 
+static void
+numpy_loop_exec_inplace_chunk(
+    const struct PyJitLoopPlan *lp, int typenum, uint8_t dk, uint8_t unit_contig,
+    char *base_ptr, const char *src_base_ptr,
+    npy_intp step_off, npy_intp src_step_off, Py_ssize_t len)
+{
+    if (lp->orc_fn != NULL && lp->orc_dtype_kind == dk && lp->orc_unit_contig == unit_contig) {
+        lp->orc_fn(base_ptr, src_base_ptr, (intptr_t)step_off,
+                   (intptr_t)src_step_off, (intptr_t)len, lp->const_val);
+        crossjit_stats.v4_tierb_exec_hit++;
+        return;
+    }
+    if (lp->kind == NUMPY_LOOP_PLAN_AFFINE_RECURRENCE) {
+        double c = lp->const_val;
+        if (typenum == NPY_DOUBLE) {
+            if (unit_contig) {
+                double *p = (double *)base_ptr;
+                double prev = p[-1];
+                for (Py_ssize_t k = 0; k < len; k++) {
+                    prev = (p[k] + prev) / c;
+                    p[k] = prev;
+                }
+            }
+            else {
+                for (Py_ssize_t k = 0; k < len; k++) {
+                    double *dst = (double *)(base_ptr + k * step_off);
+                    const double *src = (const double *)(src_base_ptr + k * src_step_off);
+                    *dst = (*dst + *src) / c;
+                }
+            }
+        }
+        else {
+            float cf = (float)c;
+            for (Py_ssize_t k = 0; k < len; k++) {
+                float *dst = (float *)(base_ptr + k * step_off);
+                const float *src = (const float *)(src_base_ptr + k * src_step_off);
+                *dst = (*dst + *src) / cf;
+            }
+        }
+        return;
+    }
+    double c = lp->const_val;
+    int is_const = (lp->kind == NUMPY_LOOP_PLAN_SUBSCR_SINGLE_CONST);
+    if (typenum == NPY_DOUBLE) {
+        for (Py_ssize_t k = 0; k < len; k++) {
+            double *dst = (double *)(base_ptr + k * step_off);
+            double rhs = is_const ? c : *(const double *)(src_base_ptr + k * src_step_off);
+            if (lp->op == CJ_OP_ADD) *dst += rhs;
+            else if (lp->op == CJ_OP_SUBTRACT) *dst -= rhs;
+            else if (lp->op == CJ_OP_MULTIPLY) *dst *= rhs;
+            else *dst /= rhs;
+        }
+    }
+    else {
+        float cf = (float)c;
+        for (Py_ssize_t k = 0; k < len; k++) {
+            float *dst = (float *)(base_ptr + k * step_off);
+            float rhs = is_const ? cf : *(const float *)(src_base_ptr + k * src_step_off);
+            if (lp->op == CJ_OP_ADD) *dst += rhs;
+            else if (lp->op == CJ_OP_SUBTRACT) *dst -= rhs;
+            else if (lp->op == CJ_OP_MULTIPLY) *dst *= rhs;
+            else *dst /= rhs;
+        }
+    }
+}
+
 static PyJitResult
 numpy_crossjit_run_counted_loop(PyJitLoopPlan *opaque,
                                 const PyJitLoopExecArgs *args)
 {
     struct PyJitLoopPlan *lp = (struct PyJitLoopPlan *)opaque;
-    if (lp == NULL || args == NULL || args->container == NULL ||
+    if (lp == NULL || args == NULL || args->struct_size < sizeof(*args) ||
+        args->container == NULL ||
         args->completed == NULL || !PyArray_CheckExact(args->container)) {
         return PYJIT_RESULT_MISS;
     }
@@ -2467,6 +2788,319 @@ numpy_crossjit_run_counted_loop(PyJitLoopPlan *opaque,
     }
     PyArrayObject *arr = (PyArrayObject *)args->container;
     int typenum = PyArray_TYPE(arr);
+    if (lp->kind == NUMPY_LOOP_PLAN_SLICE_AXPY) {
+        if (!PyArray_ISWRITEABLE(arr) || !PyArray_ISNOTSWAPPED(arr) ||
+            !PyArray_ISALIGNED(arr) ||
+            (typenum != NPY_DOUBLE && typenum != NPY_FLOAT)) {
+            return PYJIT_RESULT_MISS;
+        }
+        int errmask = 0;
+        if (_get_bufsize_errmask(NULL, &errmask) < 0) {
+            PyErr_Clear();
+            return PYJIT_RESULT_MISS;
+        }
+        if ((errmask & ~0x249) != 0) {
+            return PYJIT_RESULT_MISS;
+        }
+        if (lp->dst_ndim != (uint8_t)PyArray_NDIM(arr)) {
+            return PYJIT_RESULT_MISS;
+        }
+        char *dst_ptr = PyArray_BYTES(arr);
+        npy_intp m_len = -1;
+        npy_intp dst_mstride = 0;
+        for (uint8_t d = 0; d < lp->dst_ndim; d++) {
+            const PyJitLoopSliceDim *sd = &lp->dst_dims[d];
+            npy_intp dim_len = PyArray_DIM(arr, d);
+            npy_intp dim_st = PyArray_STRIDE(arr, d);
+            if (sd->kind == PYJIT_SUBSCR_INDEX) {
+                if (sd->index.iv_coeff != 0) return PYJIT_RESULT_MISS;
+                Py_ssize_t idx = sd->index.offset +
+                    (lp->dst_idx_inv[d] >= 0 ? args->inv_values[lp->dst_idx_inv[d]] : 0);
+                if (idx < 0) idx += dim_len;
+                if (idx < 0 || idx >= dim_len) return PYJIT_RESULT_MISS;
+                dst_ptr += idx * dim_st;
+            }
+            else {
+                if (m_len >= 0) return PYJIT_RESULT_MISS;
+                if ((sd->has_start && sd->start.iv_coeff != 0) ||
+                    (sd->has_stop && sd->stop.iv_coeff != 0) ||
+                    (sd->has_step && sd->step.iv_coeff != 0)) {
+                    return PYJIT_RESULT_MISS;
+                }
+                Py_ssize_t step = sd->has_step ?
+                    (sd->step.offset + (lp->dst_step_inv[d] >= 0 ? args->inv_values[lp->dst_step_inv[d]] : 0)) : 1;
+                if (step == 0) return PYJIT_RESULT_MISS;
+                Py_ssize_t s0 = sd->has_start ?
+                    (sd->start.offset + (lp->dst_start_inv[d] >= 0 ? args->inv_values[lp->dst_start_inv[d]] : 0)) :
+                    (step > 0 ? 0 : dim_len - 1);
+                Py_ssize_t s1 = sd->has_stop ?
+                    (sd->stop.offset + (lp->dst_stop_inv[d] >= 0 ? args->inv_values[lp->dst_stop_inv[d]] : 0)) :
+                    (step > 0 ? dim_len : -dim_len - 1);
+                Py_ssize_t slen = PySlice_AdjustIndices(dim_len, &s0, &s1, step);
+                if (slen > 0) dst_ptr += s0 * dim_st;
+                m_len = slen;
+                dst_mstride = dim_st * step;
+            }
+        }
+        if (m_len < 0) return PYJIT_RESULT_MISS;
+        if (m_len == 0) {
+            *args->completed = args->len;
+            crossjit_stats.v4_loop_lifted_exec_hit++;
+            return PYJIT_RESULT_HIT;
+        }
+        double t_scale[PYJIT_LOOP_MAX_AXPY_TERMS];
+        const char *t_sptr[PYJIT_LOOP_MAX_AXPY_TERMS] = {0};
+        npy_intp t_skstride[PYJIT_LOOP_MAX_AXPY_TERMS] = {0};
+        const char *t_vptr[PYJIT_LOOP_MAX_AXPY_TERMS] = {0};
+        npy_intp t_vkstride[PYJIT_LOOP_MAX_AXPY_TERMS] = {0};
+        npy_intp t_vmstride[PYJIT_LOOP_MAX_AXPY_TERMS] = {0};
+        Py_ssize_t last_iv = args->start + (args->len - 1) * args->step;
+        npy_intp itemsize = PyArray_ITEMSIZE(arr);
+        for (uint8_t t = 0; t < lp->axpy_term_count; t++) {
+            const NumpyLoopAxpyTermPlan *lt = &lp->axpy_terms[t];
+            t_scale[t] = 1.0;
+            if (lt->scale_extra_slot >= 0) {
+                PyObject *sobj = args->extra_objs[lt->scale_extra_slot];
+                if (sobj == NULL) return PYJIT_RESULT_MISS;
+                if (PyFloat_CheckExact(sobj)) {
+                    t_scale[t] = PyFloat_AS_DOUBLE(sobj);
+                }
+                else if (Py_TYPE(sobj) == &PyDoubleArrType_Type) {
+                    t_scale[t] = PyArrayScalar_VAL(sobj, Double);
+                }
+                else if (Py_TYPE(sobj) == &PyFloatArrType_Type) {
+                    t_scale[t] = (double)PyArrayScalar_VAL(sobj, Float);
+                }
+                else if (PyLong_CheckExact(sobj)) {
+                    t_scale[t] = PyLong_AsDouble(sobj);
+                    if (PyErr_Occurred()) { PyErr_Clear(); return PYJIT_RESULT_MISS; }
+                }
+                else {
+                    return PYJIT_RESULT_MISS;
+                }
+            }
+            if (lt->scalar_extra_slot >= 0) {
+                PyObject *sa_obj = args->extra_objs[lt->scalar_extra_slot];
+                if (sa_obj == NULL || !PyArray_CheckExact(sa_obj)) return PYJIT_RESULT_MISS;
+                PyArrayObject *sarr = (PyArrayObject *)sa_obj;
+                if (PyArray_TYPE(sarr) != typenum || !PyArray_ISNOTSWAPPED(sarr) ||
+                    !PyArray_ISALIGNED(sarr) || PyArray_NDIM(sarr) != lt->scalar_ndim) {
+                    return PYJIT_RESULT_MISS;
+                }
+                if (!numpy_crossjit_store_alias_check(
+                        dst_ptr, 1, &m_len, &dst_mstride, itemsize, sarr)) {
+                    return PYJIT_RESULT_MISS;
+                }
+                const char *sp = PyArray_BYTES(sarr);
+                npy_intp sks = 0;
+                for (uint8_t d = 0; d < lt->scalar_ndim; d++) {
+                    npy_intp dlen = PyArray_DIM(sarr, d);
+                    npy_intp dst_s = PyArray_STRIDE(sarr, d);
+                    Py_ssize_t inv = lt->scalar_inv_slot[d] >= 0 ?
+                        args->inv_values[lt->scalar_inv_slot[d]] : 0;
+                    Py_ssize_t i0 = lt->scalar_idx[d].iv_coeff * args->start + inv + lt->scalar_idx[d].offset;
+                    Py_ssize_t i1 = lt->scalar_idx[d].iv_coeff * last_iv + inv + lt->scalar_idx[d].offset;
+                    if (i0 < 0 || i0 >= dlen || i1 < 0 || i1 >= dlen) return PYJIT_RESULT_MISS;
+                    sp += i0 * dst_s;
+                    sks += lt->scalar_idx[d].iv_coeff * args->step * dst_s;
+                }
+                t_sptr[t] = sp;
+                t_skstride[t] = sks;
+            }
+            PyObject *va_obj = args->extra_objs[lt->vec_extra_slot];
+            if (va_obj == NULL || !PyArray_CheckExact(va_obj)) return PYJIT_RESULT_MISS;
+            PyArrayObject *varr = (PyArrayObject *)va_obj;
+            if (PyArray_TYPE(varr) != typenum || !PyArray_ISNOTSWAPPED(varr) ||
+                !PyArray_ISALIGNED(varr) || PyArray_NDIM(varr) != lt->vec_ndim) {
+                return PYJIT_RESULT_MISS;
+            }
+            if (!numpy_crossjit_store_alias_check(
+                    dst_ptr, 1, &m_len, &dst_mstride, itemsize, varr)) {
+                return PYJIT_RESULT_MISS;
+            }
+            const char *vp = PyArray_BYTES(varr);
+            npy_intp vks = 0, vms = 0;
+            npy_intp vlen = -1;
+            for (uint8_t d = 0; d < lt->vec_ndim; d++) {
+                const PyJitLoopSliceDim *sd = &lt->vec_dims[d];
+                npy_intp dlen = PyArray_DIM(varr, d);
+                npy_intp dstr = PyArray_STRIDE(varr, d);
+                if (sd->kind == PYJIT_SUBSCR_INDEX) {
+                    Py_ssize_t inv = lt->vec_idx_inv[d] >= 0 ? args->inv_values[lt->vec_idx_inv[d]] : 0;
+                    Py_ssize_t i0 = sd->index.iv_coeff * args->start + inv + sd->index.offset;
+                    Py_ssize_t i1 = sd->index.iv_coeff * last_iv + inv + sd->index.offset;
+                    if (i0 < 0 || i0 >= dlen || i1 < 0 || i1 >= dlen) return PYJIT_RESULT_MISS;
+                    vp += i0 * dstr;
+                    vks += sd->index.iv_coeff * args->step * dstr;
+                }
+                else {
+                    if (vlen >= 0) return PYJIT_RESULT_MISS;
+                    if ((sd->has_start && sd->start.iv_coeff != 0) ||
+                        (sd->has_stop && sd->stop.iv_coeff != 0) ||
+                        (sd->has_step && sd->step.iv_coeff != 0)) {
+                        return PYJIT_RESULT_MISS;
+                    }
+                    Py_ssize_t step = sd->has_step ?
+                        (sd->step.offset + (lt->vec_step_inv[d] >= 0 ? args->inv_values[lt->vec_step_inv[d]] : 0)) : 1;
+                    if (step == 0) return PYJIT_RESULT_MISS;
+                    Py_ssize_t s0 = sd->has_start ?
+                        (sd->start.offset + (lt->vec_start_inv[d] >= 0 ? args->inv_values[lt->vec_start_inv[d]] : 0)) :
+                        (step > 0 ? 0 : dlen - 1);
+                    Py_ssize_t s1 = sd->has_stop ?
+                        (sd->stop.offset + (lt->vec_stop_inv[d] >= 0 ? args->inv_values[lt->vec_stop_inv[d]] : 0)) :
+                        (step > 0 ? dlen : -dlen - 1);
+                    Py_ssize_t slen = PySlice_AdjustIndices(dlen, &s0, &s1, step);
+                    if (slen != m_len) return PYJIT_RESULT_MISS;
+                    vp += s0 * dstr;
+                    vlen = slen;
+                    vms = dstr * step;
+                }
+            }
+            if (vlen != m_len) return PYJIT_RESULT_MISS;
+            t_vptr[t] = vp;
+            t_vkstride[t] = vks;
+            t_vmstride[t] = vms;
+        }
+        /* Snapshot destination slice when FPE reporting is enabled so we can
+         * roll back cleanly and let Host replay exact Python warnings/errors. */
+        double axpy_stack_backup[256];
+        char *axpy_heap_backup = NULL;
+        char *axpy_backup = NULL;
+        npy_intp axpy_elem_sz = (typenum == NPY_DOUBLE) ? (npy_intp)sizeof(double) : (npy_intp)sizeof(float);
+        if (errmask != 0 && m_len > 0) {
+            size_t backup_bytes = (size_t)m_len * (size_t)axpy_elem_sz;
+            if (backup_bytes <= sizeof(axpy_stack_backup)) {
+                axpy_backup = (char *)axpy_stack_backup;
+            }
+            else {
+                axpy_heap_backup = (char *)PyMem_Malloc(backup_bytes);
+                if (axpy_heap_backup == NULL) {
+                    return PYJIT_RESULT_MISS;
+                }
+                axpy_backup = axpy_heap_backup;
+            }
+            if (dst_mstride == axpy_elem_sz) {
+                memcpy(axpy_backup, dst_ptr, backup_bytes);
+            }
+            else {
+                for (npy_intp m = 0; m < m_len; m++) {
+                    memcpy(axpy_backup + m * axpy_elem_sz,
+                           dst_ptr + m * dst_mstride, (size_t)axpy_elem_sz);
+                }
+            }
+        }
+        char fp_barrier;
+        npy_clear_floatstatus_barrier(&fp_barrier);
+        if (typenum == NPY_DOUBLE) {
+            if (lp->axpy_term_count == 1) {
+                double sc0 = t_scale[0];
+                const char *sp0 = t_sptr[0];
+                npy_intp sk0 = t_skstride[0];
+                const char *vp0 = t_vptr[0];
+                npy_intp vk0 = t_vkstride[0], vm0 = t_vmstride[0];
+                for (Py_ssize_t k = 0; k < args->len; k++) {
+                    double a0 = sp0 ? (sc0 * *(const double *)(sp0 + k * sk0)) : sc0;
+                    const char *vr0 = vp0 + k * vk0;
+                    if (dst_mstride == 8) {
+                        double *dp = (double *)dst_ptr;
+                        for (npy_intp m = 0; m < m_len; m++) {
+                            dp[m] += a0 * *(const double *)(vr0 + m * vm0);
+                        }
+                    }
+                    else {
+                        for (npy_intp m = 0; m < m_len; m++) {
+                            *(double *)(dst_ptr + m * dst_mstride) +=
+                                a0 * *(const double *)(vr0 + m * vm0);
+                        }
+                    }
+                }
+            }
+            else {
+                double sc0 = t_scale[0], sc1 = t_scale[1];
+                const char *sp0 = t_sptr[0], *sp1 = t_sptr[1];
+                npy_intp sk0 = t_skstride[0], sk1 = t_skstride[1];
+                const char *vp0 = t_vptr[0], *vp1 = t_vptr[1];
+                npy_intp vk0 = t_vkstride[0], vm0 = t_vmstride[0];
+                npy_intp vk1 = t_vkstride[1], vm1 = t_vmstride[1];
+                for (Py_ssize_t k = 0; k < args->len; k++) {
+                    double a0 = sp0 ? (sc0 * *(const double *)(sp0 + k * sk0)) : sc0;
+                    double a1 = sp1 ? (sc1 * *(const double *)(sp1 + k * sk1)) : sc1;
+                    const char *vr0 = vp0 + k * vk0;
+                    const char *vr1 = vp1 + k * vk1;
+                    if (dst_mstride == 8) {
+                        double *dp = (double *)dst_ptr;
+                        for (npy_intp m = 0; m < m_len; m++) {
+                            dp[m] += (*(const double *)(vr0 + m * vm0) * a0 +
+                                      *(const double *)(vr1 + m * vm1) * a1);
+                        }
+                    }
+                    else {
+                        for (npy_intp m = 0; m < m_len; m++) {
+                            *(double *)(dst_ptr + m * dst_mstride) +=
+                                (*(const double *)(vr0 + m * vm0) * a0 +
+                                 *(const double *)(vr1 + m * vm1) * a1);
+                        }
+                    }
+                }
+            }
+        }
+        else {
+            if (lp->axpy_term_count == 1) {
+                float sc0 = (float)t_scale[0];
+                const char *sp0 = t_sptr[0];
+                npy_intp sk0 = t_skstride[0];
+                const char *vp0 = t_vptr[0];
+                npy_intp vk0 = t_vkstride[0], vm0 = t_vmstride[0];
+                for (Py_ssize_t k = 0; k < args->len; k++) {
+                    float a0 = sp0 ? (sc0 * *(const float *)(sp0 + k * sk0)) : sc0;
+                    const char *vr0 = vp0 + k * vk0;
+                    for (npy_intp m = 0; m < m_len; m++) {
+                        *(float *)(dst_ptr + m * dst_mstride) +=
+                            a0 * *(const float *)(vr0 + m * vm0);
+                    }
+                }
+            }
+            else {
+                float sc0 = (float)t_scale[0], sc1 = (float)t_scale[1];
+                const char *sp0 = t_sptr[0], *sp1 = t_sptr[1];
+                npy_intp sk0 = t_skstride[0], sk1 = t_skstride[1];
+                const char *vp0 = t_vptr[0], *vp1 = t_vptr[1];
+                npy_intp vk0 = t_vkstride[0], vm0 = t_vmstride[0];
+                npy_intp vk1 = t_vkstride[1], vm1 = t_vmstride[1];
+                for (Py_ssize_t k = 0; k < args->len; k++) {
+                    float a0 = sp0 ? (sc0 * *(const float *)(sp0 + k * sk0)) : sc0;
+                    float a1 = sp1 ? (sc1 * *(const float *)(sp1 + k * sk1)) : sc1;
+                    const char *vr0 = vp0 + k * vk0;
+                    const char *vr1 = vp1 + k * vk1;
+                    for (npy_intp m = 0; m < m_len; m++) {
+                        *(float *)(dst_ptr + m * dst_mstride) +=
+                            (*(const float *)(vr0 + m * vm0) * a0 +
+                             *(const float *)(vr1 + m * vm1) * a1);
+                    }
+                }
+            }
+        }
+        if (npy_get_floatstatus_barrier(&fp_barrier) != 0 && errmask != 0) {
+            if (axpy_backup != NULL) {
+                if (dst_mstride == axpy_elem_sz) {
+                    memcpy(dst_ptr, axpy_backup, (size_t)m_len * (size_t)axpy_elem_sz);
+                }
+                else {
+                    for (npy_intp m = 0; m < m_len; m++) {
+                        memcpy(dst_ptr + m * dst_mstride,
+                               axpy_backup + m * axpy_elem_sz, (size_t)axpy_elem_sz);
+                    }
+                }
+            }
+            PyMem_Free(axpy_heap_backup);
+            *args->completed = 0;
+            return PYJIT_RESULT_MISS;
+        }
+        PyMem_Free(axpy_heap_backup);
+        *args->completed = args->len;
+        crossjit_stats.v4_loop_lifted_exec_hit++;
+        return PYJIT_RESULT_HIT;
+    }
     if ((typenum != NPY_DOUBLE && typenum != NPY_FLOAT) ||
         lp->ndim == 0 || lp->ndim != (uint8_t)PyArray_NDIM(arr)) {
         return PYJIT_RESULT_MISS;
@@ -2588,72 +3222,58 @@ numpy_crossjit_run_counted_loop(PyJitLoopPlan *opaque,
             }
         }
         char fp_barrier;
-        npy_clear_floatstatus_barrier(&fp_barrier);
-        if (lp->orc_fn != NULL && lp->orc_dtype_kind == dk && lp->orc_unit_contig == unit_contig) {
-            lp->orc_fn(base_ptr, src_base_ptr, (intptr_t)step_off,
-                       (intptr_t)src_step_off, (intptr_t)args->len, lp->const_val);
-            crossjit_stats.v4_tierb_exec_hit++;
+        if (errmask == 0) {
+            numpy_loop_exec_inplace_chunk(
+                lp, typenum, dk, unit_contig,
+                base_ptr, src_base_ptr, step_off, src_step_off, args->len);
+            *args->completed = args->len;
+            crossjit_stats.v4_loop_lifted_exec_hit++;
+            return PYJIT_RESULT_HIT;
         }
-        else if (lp->kind == NUMPY_LOOP_PLAN_AFFINE_RECURRENCE) {
-            double c = lp->const_val;
+        /* When FPE reporting is enabled (default warn/raise/call), execute in
+         * small stack-backed chunks so any FPE rolls back the faulting chunk
+         * and returns completed = k, letting Host replay from iteration k with
+         * exact warning/exception semantics and untouched trailing elements. */
+        enum { CJ_LOOP_FPE_CHUNK = 64 };
+        double backup_f64[CJ_LOOP_FPE_CHUNK];
+        float backup_f32[CJ_LOOP_FPE_CHUNK];
+        Py_ssize_t k = 0;
+        while (k < args->len) {
+            Py_ssize_t cnt = (args->len - k) < CJ_LOOP_FPE_CHUNK ?
+                             (args->len - k) : CJ_LOOP_FPE_CHUNK;
+            char *chunk_base = base_ptr + k * step_off;
+            const char *chunk_src = src_base_ptr + k * src_step_off;
             if (typenum == NPY_DOUBLE) {
-                if (unit_contig) {
-                    double *p = (double *)base_ptr;
-                    double prev = p[-1];
-                    for (Py_ssize_t k = 0; k < args->len; k++) {
-                        prev = (p[k] + prev) / c;
-                        p[k] = prev;
+                for (Py_ssize_t t = 0; t < cnt; t++) {
+                    backup_f64[t] = *(const double *)(chunk_base + t * step_off);
+                }
+            }
+            else {
+                for (Py_ssize_t t = 0; t < cnt; t++) {
+                    backup_f32[t] = *(const float *)(chunk_base + t * step_off);
+                }
+            }
+            npy_clear_floatstatus_barrier(&fp_barrier);
+            numpy_loop_exec_inplace_chunk(
+                lp, typenum, dk, unit_contig,
+                chunk_base, chunk_src, step_off, src_step_off, cnt);
+            if (npy_get_floatstatus_barrier(&fp_barrier) != 0) {
+                if (typenum == NPY_DOUBLE) {
+                    for (Py_ssize_t t = cnt - 1; t >= 0; t--) {
+                        *(double *)(chunk_base + t * step_off) = backup_f64[t];
                     }
                 }
                 else {
-                    for (Py_ssize_t k = 0; k < args->len; k++) {
-                        double *dst = (double *)(base_ptr + k * step_off);
-                        const double *src = (const double *)(src_base_ptr + k * src_step_off);
-                        *dst = (*dst + *src) / c;
+                    for (Py_ssize_t t = cnt - 1; t >= 0; t--) {
+                        *(float *)(chunk_base + t * step_off) = backup_f32[t];
                     }
                 }
+                *args->completed = k;
+                return PYJIT_RESULT_MISS;
             }
-            else {
-                float cf = (float)c;
-                for (Py_ssize_t k = 0; k < args->len; k++) {
-                    float *dst = (float *)(base_ptr + k * step_off);
-                    const float *src = (const float *)(src_base_ptr + k * src_step_off);
-                    *dst = (*dst + *src) / cf;
-                }
-            }
+            k += cnt;
         }
-        else {
-            double c = lp->const_val;
-            int is_const = (lp->kind == NUMPY_LOOP_PLAN_SUBSCR_SINGLE_CONST);
-            if (typenum == NPY_DOUBLE) {
-                for (Py_ssize_t k = 0; k < args->len; k++) {
-                    double *dst = (double *)(base_ptr + k * step_off);
-                    double rhs = is_const ? c : *(const double *)(src_base_ptr + k * src_step_off);
-                    if (lp->op == CJ_OP_ADD) *dst += rhs;
-                    else if (lp->op == CJ_OP_SUBTRACT) *dst -= rhs;
-                    else if (lp->op == CJ_OP_MULTIPLY) *dst *= rhs;
-                    else *dst /= rhs;
-                }
-            }
-            else {
-                float cf = (float)c;
-                for (Py_ssize_t k = 0; k < args->len; k++) {
-                    float *dst = (float *)(base_ptr + k * step_off);
-                    float rhs = is_const ? cf : *(const float *)(src_base_ptr + k * src_step_off);
-                    if (lp->op == CJ_OP_ADD) *dst += rhs;
-                    else if (lp->op == CJ_OP_SUBTRACT) *dst -= rhs;
-                    else if (lp->op == CJ_OP_MULTIPLY) *dst *= rhs;
-                    else *dst /= rhs;
-                }
-            }
-        }
-        /* All iterations were committed in-place; if FPE occurred under
-         * warn/ignore mode, report completed = len and signal MISS so Host
-         * stops cleanly. */
         *args->completed = args->len;
-        if (npy_get_floatstatus_barrier(&fp_barrier) != 0 && errmask != 0) {
-            return PYJIT_RESULT_MISS;
-        }
         crossjit_stats.v4_loop_lifted_exec_hit++;
         return PYJIT_RESULT_HIT;
     }
@@ -2824,6 +3444,9 @@ numpy_crossjit_init(PyObject *module)
         .prepare_counted_loop = numpy_crossjit_prepare_counted_loop,
         .run_counted_loop = numpy_crossjit_run_counted_loop,
         .destroy_loop_plan = numpy_crossjit_destroy_loop_plan,
+        .resolve_subscript = numpy_crossjit_resolve_subscript,
+        .execute_region = numpy_crossjit_execute_region,
+        .supports_store_fusion = 1,
 #ifdef PYJIT_SINGLE_NODE_REGION_CAPABILITY
         .supports_single_node_regions = 1,
 #endif
@@ -2834,6 +3457,7 @@ numpy_crossjit_init(PyObject *module)
     const char *separate_guards = Py_GETENV("NPY_CROSSJIT_DIAGNOSTIC_SEPARATE_GUARDS");
     if (separate_guards != NULL && strcmp(separate_guards, "1") == 0) {
         crossjit_provider.run_guarded_region = NULL;
+        crossjit_provider.execute_region = NULL;
     }
     return PyJit_RegisterProvider(&crossjit_provider);
 #endif

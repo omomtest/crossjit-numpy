@@ -1333,6 +1333,8 @@ unique_hash_so = static_library(
   ],
 )
 
+crossjit_gen_runtime = meson.project_source_root() / '../crossjit-generator/crossjit_generator/runtime'
+
 py.extension_module('_multiarray_umath',
   [
     config_h,
@@ -1346,7 +1348,7 @@ py.extension_module('_multiarray_umath',
     npy_math_internal_h,
   ],
   objects: svml_objects,
-  c_args: c_args_common,
+  c_args: c_args_common + ['-I' + crossjit_gen_runtime],
   cpp_args: cpp_args_common,
   include_directories: [
     'include',
@@ -1365,6 +1367,38 @@ py.extension_module('_multiarray_umath',
   install: true,
   subdir: 'numpy/_core',
 )
+
+# Optional CrossJIT v4 Tier-B LLVM ORC shared library (loaded via dlopen)
+crossjit_llvm_opt = get_option('crossjit-llvm')
+if not crossjit_llvm_opt.disabled()
+  llvm_config_prog = find_program(
+    'llvm-config',
+    '/opt/homebrew/opt/llvm@21/bin/llvm-config',
+    '/opt/homebrew/opt/llvm/bin/llvm-config',
+    '/usr/local/opt/llvm@21/bin/llvm-config',
+    required: crossjit_llvm_opt.enabled(),
+  )
+  if llvm_config_prog.found()
+    llvm_includedir = run_command(llvm_config_prog, '--includedir', check: true).stdout().strip()
+    llvm_libdir = run_command(llvm_config_prog, '--libdir', check: true).stdout().strip()
+    crossjit_llvm_lib_name = host_machine.system() == 'darwin' ? 'libcrossjit_llvm.dylib' : 'libcrossjit_llvm.so'
+    custom_target(
+      'crossjit_llvm',
+      output: crossjit_llvm_lib_name,
+      command: cc.cmd_array() + [
+        '-O3', '-fPIC', '-shared',
+        '-I' + crossjit_gen_runtime,
+        '-I' + llvm_includedir,
+        crossjit_gen_runtime / 'cj_llvm_orc.c',
+        '-o', '@OUTPUT@',
+        '-L' + llvm_libdir, '-lLLVM', '-Wl,-rpath,' + llvm_libdir,
+      ],
+      build_by_default: true,
+      install: true,
+      install_dir: py.get_install_dir() / 'numpy/_core',
+    )
+  endif
+endif
 
 # Build SIMD module
 # -----------------

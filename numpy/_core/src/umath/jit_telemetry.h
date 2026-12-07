@@ -6,7 +6,7 @@
 #include <Python.h>
 #include <stdint.h>
 
-#include "jit_llvm_orc.h"
+#include "cj_llvm_orc.h"
 
 typedef struct {
     uint64_t nodes_recognized;

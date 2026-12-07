@@ -31,25 +31,37 @@
 static inline double
 cj_simd_scalar_min_f64(double a, double b)
 {
-    return (a <= b || npy_isnan(a)) ? a : b;
+    if (npy_isnan(a)) return a;
+    if (npy_isnan(b)) return b;
+    if (a == 0.0 && b == 0.0) return npy_signbit(a) ? a : b;
+    return a < b ? a : b;
 }
 
 static inline double
 cj_simd_scalar_max_f64(double a, double b)
 {
-    return (a >= b || npy_isnan(a)) ? a : b;
+    if (npy_isnan(a)) return a;
+    if (npy_isnan(b)) return b;
+    if (a == 0.0 && b == 0.0) return npy_signbit(a) ? b : a;
+    return a > b ? a : b;
 }
 
 static inline float
 cj_simd_scalar_min_f32(float a, float b)
 {
-    return (a <= b || npy_isnan(a)) ? a : b;
+    if (npy_isnan(a)) return a;
+    if (npy_isnan(b)) return b;
+    if (a == 0.0f && b == 0.0f) return npy_signbit(a) ? a : b;
+    return a < b ? a : b;
 }
 
 static inline float
 cj_simd_scalar_max_f32(float a, float b)
 {
-    return (a >= b || npy_isnan(a)) ? a : b;
+    if (npy_isnan(a)) return a;
+    if (npy_isnan(b)) return b;
+    if (a == 0.0f && b == 0.0f) return npy_signbit(a) ? b : a;
+    return a > b ? a : b;
 }
 
 /* =========================================================================
@@ -60,30 +72,31 @@ cj_simd_scalar_max_f32(float a, float b)
 static inline float64x2_t
 cj_neon_min_f64(float64x2_t a, float64x2_t b)
 {
-    return vbslq_f64(vcgtq_f64(a, b), b, a);
+    return vminq_f64(a, b);
 }
 
 static inline float64x2_t
 cj_neon_max_f64(float64x2_t a, float64x2_t b)
 {
-    return vbslq_f64(vcltq_f64(a, b), b, a);
+    return vmaxq_f64(a, b);
 }
 
 static inline float32x4_t
 cj_neon_min_f32(float32x4_t a, float32x4_t b)
 {
-    return vbslq_f32(vcgtq_f32(a, b), b, a);
+    return vminq_f32(a, b);
 }
 
 static inline float32x4_t
 cj_neon_max_f32(float32x4_t a, float32x4_t b)
 {
-    return vbslq_f32(vcltq_f32(a, b), b, a);
+    return vmaxq_f32(a, b);
 }
 
 #define CJ_DEFINE_SIMD_TILE_OP(NAME, CT, VT, LANES, VLD, VST, VDUP,           \
                                VADD, VSUB, VMUL, VDIV, VNEG, VSQRT, VABS,     \
-                               VMIN, VMAX, SMIN, SMAX, SSQRT, SABS)           \
+                               VMIN, VMAX, SMIN, SMAX, SSQRT, SABS,           \
+                               SEXP, STANH)                                   \
 static inline int                                                             \
 NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
      const CT *restrict rp, int r_scalar,                                     \
@@ -177,6 +190,12 @@ NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
                     VST(op_out + k, VABS(VLD(lp + k)));                       \
                 for (; k < count; k++) op_out[k] = SABS(lp[k]);               \
                 return 1;                                                     \
+            case CJ_OP_EXP:                                                   \
+                for (; k < count; k++) op_out[k] = SEXP(lp[k]);               \
+                return 1;                                                     \
+            case CJ_OP_TANH:                                                  \
+                for (; k < count; k++) op_out[k] = STANH(lp[k]);              \
+                return 1;                                                     \
             case CJ_OP_MINIMUM:                                               \
                 for (; k + LANES <= count; k += LANES)                        \
                     VST(op_out + k, VMIN(VLD(lp + k), VLD(rp + k)));          \
@@ -264,6 +283,18 @@ NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
                 for (; k < count; k++) op_out[k] = sv;                        \
                 return 1;                                                     \
             }                                                                 \
+            case CJ_OP_EXP: {                                                 \
+                CT sv = SEXP(ls); VT v = VDUP(sv);                            \
+                for (; k + LANES <= count; k += LANES) VST(op_out + k, v);    \
+                for (; k < count; k++) op_out[k] = sv;                        \
+                return 1;                                                     \
+            }                                                                 \
+            case CJ_OP_TANH: {                                                \
+                CT sv = STANH(ls); VT v = VDUP(sv);                           \
+                for (; k + LANES <= count; k += LANES) VST(op_out + k, v);    \
+                for (; k < count; k++) op_out[k] = sv;                        \
+                return 1;                                                     \
+            }                                                                 \
             case CJ_OP_MINIMUM:                                               \
                 for (; k + LANES <= count; k += LANES)                        \
                     VST(op_out + k, VMIN(lv, VLD(rp + k)));                   \
@@ -347,6 +378,12 @@ NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
                     VST(op_out + k, VABS(VLD(lp + k)));                       \
                 for (; k < count; k++) op_out[k] = SABS(lp[k]);               \
                 return 1;                                                     \
+            case CJ_OP_EXP:                                                   \
+                for (; k < count; k++) op_out[k] = SEXP(lp[k]);               \
+                return 1;                                                     \
+            case CJ_OP_TANH:                                                  \
+                for (; k < count; k++) op_out[k] = STANH(lp[k]);              \
+                return 1;                                                     \
             case CJ_OP_MINIMUM:                                               \
                 for (; k + LANES <= count; k += LANES)                        \
                     VST(op_out + k, VMIN(VLD(lp + k), rv));                   \
@@ -371,6 +408,8 @@ NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
         case CJ_OP_SQRT: res = SSQRT(lv); break;                              \
         case CJ_OP_SQUARE: res = lv * lv; break;                              \
         case CJ_OP_ABS: res = SABS(lv); break;                                \
+        case CJ_OP_EXP: res = SEXP(lv); break;                                \
+        case CJ_OP_TANH: res = STANH(lv); break;                              \
         case CJ_OP_MINIMUM: res = SMIN(lv, rv); break;                        \
         case CJ_OP_MAXIMUM: res = SMAX(lv, rv); break;                        \
         default: return 0;                                                    \
@@ -386,14 +425,14 @@ CJ_DEFINE_SIMD_TILE_OP(cj_simd_tile_op_f64, double, float64x2_t, 2,
                        vaddq_f64, vsubq_f64, vmulq_f64, vdivq_f64, vnegq_f64,
                        vsqrtq_f64, vabsq_f64, cj_neon_min_f64, cj_neon_max_f64,
                        cj_simd_scalar_min_f64, cj_simd_scalar_max_f64,
-                       npy_sqrt, npy_fabs)
+                       npy_sqrt, npy_fabs, npy_exp, npy_tanh)
 
 CJ_DEFINE_SIMD_TILE_OP(cj_simd_tile_op_f32, float, float32x4_t, 4,
                        vld1q_f32, vst1q_f32, vdupq_n_f32,
                        vaddq_f32, vsubq_f32, vmulq_f32, vdivq_f32, vnegq_f32,
                        vsqrtq_f32, vabsq_f32, cj_neon_min_f32, cj_neon_max_f32,
                        cj_simd_scalar_min_f32, cj_simd_scalar_max_f32,
-                       npy_sqrtf, npy_fabsf)
+                       npy_sqrtf, npy_fabsf, npy_expf, npy_tanhf)
 
 #elif defined(CJ_SIMD_AVX2)
 
@@ -451,7 +490,8 @@ cj_avx2_abs_f32(__m256 a)
 
 #define CJ_DEFINE_SIMD_TILE_OP(NAME, CT, VT, LANES, VLD, VST, VDUP,           \
                                VADD, VSUB, VMUL, VDIV, VNEG, VSQRT, VABS,     \
-                               VMIN, VMAX, SMIN, SMAX, SSQRT, SABS)           \
+                               VMIN, VMAX, SMIN, SMAX, SSQRT, SABS,           \
+                               SEXP, STANH)                                   \
 static inline int                                                             \
 NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
      const CT *restrict rp, int r_scalar,                                     \
@@ -500,6 +540,12 @@ NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
                 for (; k + LANES <= count; k += LANES)                        \
                     VST(op_out + k, VABS(VLD(lp + k)));                       \
                 for (; k < count; k++) op_out[k] = SABS(lp[k]);               \
+                return 1;                                                     \
+            case CJ_OP_EXP:                                                   \
+                for (; k < count; k++) op_out[k] = SEXP(lp[k]);               \
+                return 1;                                                     \
+            case CJ_OP_TANH:                                                  \
+                for (; k < count; k++) op_out[k] = STANH(lp[k]);              \
                 return 1;                                                     \
             case CJ_OP_MINIMUM:                                               \
                 for (; k + LANES <= count; k += LANES)                        \
@@ -602,6 +648,12 @@ NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
                     VST(op_out + k, VABS(VLD(lp + k)));                       \
                 for (; k < count; k++) op_out[k] = SABS(lp[k]);               \
                 return 1;                                                     \
+            case CJ_OP_EXP:                                                   \
+                for (; k < count; k++) op_out[k] = SEXP(lp[k]);               \
+                return 1;                                                     \
+            case CJ_OP_TANH:                                                  \
+                for (; k < count; k++) op_out[k] = STANH(lp[k]);              \
+                return 1;                                                     \
             case CJ_OP_MINIMUM:                                               \
                 for (; k + LANES <= count; k += LANES)                        \
                     VST(op_out + k, VMIN(VLD(lp + k), rv));                   \
@@ -639,7 +691,7 @@ CJ_DEFINE_SIMD_TILE_OP(cj_simd_tile_op_f64, double, __m256d, 4,
                        cj_avx2_neg_f64, _mm256_sqrt_pd, cj_avx2_abs_f64,
                        cj_avx2_min_f64, cj_avx2_max_f64,
                        cj_simd_scalar_min_f64, cj_simd_scalar_max_f64,
-                       npy_sqrt, npy_fabs)
+                       npy_sqrt, npy_fabs, npy_exp, npy_tanh)
 
 CJ_DEFINE_SIMD_TILE_OP(cj_simd_tile_op_f32, float, __m256, 8,
                        _mm256_loadu_ps, _mm256_storeu_ps, _mm256_set1_ps,
@@ -647,11 +699,11 @@ CJ_DEFINE_SIMD_TILE_OP(cj_simd_tile_op_f32, float, __m256, 8,
                        cj_avx2_neg_f32, _mm256_sqrt_ps, cj_avx2_abs_f32,
                        cj_avx2_min_f32, cj_avx2_max_f32,
                        cj_simd_scalar_min_f32, cj_simd_scalar_max_f32,
-                       npy_sqrtf, npy_fabsf)
+                       npy_sqrtf, npy_fabsf, npy_expf, npy_tanhf)
 
 #else /* Portable scalar fallback */
 
-#define CJ_DEFINE_SCALAR_TILE_OP(NAME, CT, SMIN, SMAX, SSQRT, SABS)           \
+#define CJ_DEFINE_SCALAR_TILE_OP(NAME, CT, SMIN, SMAX, SSQRT, SABS, SEXP, STANH) \
 static inline int                                                             \
 NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
      const CT *restrict rp, int r_scalar,                                     \
@@ -669,6 +721,8 @@ NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
             case CJ_OP_SQRT: op_out[k] = SSQRT(a); break;                     \
             case CJ_OP_SQUARE: op_out[k] = a * a; break;                      \
             case CJ_OP_ABS: op_out[k] = SABS(a); break;                       \
+            case CJ_OP_EXP: op_out[k] = SEXP(a); break;                       \
+            case CJ_OP_TANH: op_out[k] = STANH(a); break;                     \
             case CJ_OP_MINIMUM: op_out[k] = SMIN(a, b); break;                \
             case CJ_OP_MAXIMUM: op_out[k] = SMAX(a, b); break;                \
             default: return 0;                                                \
@@ -679,10 +733,10 @@ NAME(uint8_t op, const CT *restrict lp, int l_scalar,                         \
 
 CJ_DEFINE_SCALAR_TILE_OP(cj_simd_tile_op_f64, double,
                          cj_simd_scalar_min_f64, cj_simd_scalar_max_f64,
-                         npy_sqrt, npy_fabs)
+                         npy_sqrt, npy_fabs, npy_exp, npy_tanh)
 CJ_DEFINE_SCALAR_TILE_OP(cj_simd_tile_op_f32, float,
                          cj_simd_scalar_min_f32, cj_simd_scalar_max_f32,
-                         npy_sqrtf, npy_fabsf)
+                         npy_sqrtf, npy_fabsf, npy_expf, npy_tanhf)
 
 #endif
 
