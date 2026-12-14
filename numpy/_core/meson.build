@@ -1266,7 +1266,6 @@ src_umath = umath_gen_headers + [
   'src/umath/dispatching.cpp',
   'src/umath/extobj.c',
   'src/umath/jit_provider.c',
-  'src/umath/jit_kernel.c',
   'src/umath/jit_telemetry.c',
   'src/umath/legacy_array_method.c',
   'src/umath/override.c',
