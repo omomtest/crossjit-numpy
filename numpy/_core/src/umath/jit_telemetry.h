@@ -30,6 +30,14 @@ typedef struct {
     uint64_t v4_store_fused_exec_hit;
     uint64_t v4_tierb_exec_hit;
     uint64_t v4_loop_lifted_exec_hit;
+    uint64_t v4_conv2d_exec_hit;
+    uint64_t v4_maxpool2d_exec_hit;
+    uint64_t v4_trmm_exec_hit;
+    uint64_t v4_seidel_exec_hit;
+    uint64_t v4_lu_exec_hit;
+    uint64_t v4_cholesky_exec_hit;
+    uint64_t v4_softmax_exec_hit;
+    uint64_t v4_fpe_rollback_miss;
     uint64_t v4_shape_poly_guard_hit;
     uint64_t stage_plans_built;
     uint64_t stage_exec_hit;

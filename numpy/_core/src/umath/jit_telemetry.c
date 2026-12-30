@@ -101,6 +101,14 @@ numpy_crossjit_build_stats_dict(CjTierBGetStatsFn tierb_get_stats)
     ADD_COUNTER(v4_store_fused_exec_hit);
     ADD_COUNTER(v4_tierb_exec_hit);
     ADD_COUNTER(v4_loop_lifted_exec_hit);
+    ADD_COUNTER(v4_conv2d_exec_hit);
+    ADD_COUNTER(v4_maxpool2d_exec_hit);
+    ADD_COUNTER(v4_trmm_exec_hit);
+    ADD_COUNTER(v4_seidel_exec_hit);
+    ADD_COUNTER(v4_lu_exec_hit);
+    ADD_COUNTER(v4_cholesky_exec_hit);
+    ADD_COUNTER(v4_softmax_exec_hit);
+    ADD_COUNTER(v4_fpe_rollback_miss);
     ADD_COUNTER(v4_shape_poly_guard_hit);
     ADD_COUNTER(stage_plans_built);
     ADD_COUNTER(stage_exec_hit);

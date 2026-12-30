@@ -1746,3 +1746,4 @@ def datetime_as_string(arr, unit=None, timezone="naive", casting="same_kind"):
 # Register bundled intrinsic identities only in CrossJIT-enabled builds.
 if hasattr(_multiarray_umath, '_crossjit_register_intrinsic'):
     _multiarray_umath._crossjit_register_intrinsic(dot, 23)
+    _multiarray_umath._crossjit_register_intrinsic(where, 31)

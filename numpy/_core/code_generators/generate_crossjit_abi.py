@@ -97,26 +97,45 @@ def build_numpy_abi_spec() -> ProviderAbiSpec:
         left_type_expr='&PyArray_Type',
         summary=summary,
     ))
-    ops.append(OperationSpec(
-        name='cmp_lt_arr_arr',
-        kind='compare',
-        op_expr='Py_LT',
-        left_type_expr='&PyArray_Type',
-        right_type_expr='&PyArray_Type',
-        summary=summary,
-    ))
-    ops.append(OperationSpec(
-        name='cmp_le_arr_arr',
-        kind='compare',
-        op_expr='Py_LE',
-        left_type_expr='&PyArray_Type',
-        right_type_expr='&PyArray_Type',
-        summary=summary,
-    ))
+    cmp_ops = [
+        ('lt', 'Py_LT'),
+        ('le', 'Py_LE'),
+        ('gt', 'Py_GT'),
+        ('ge', 'Py_GE'),
+        ('eq', 'Py_EQ'),
+        ('ne', 'Py_NE'),
+    ]
+    for oname, oexpr in cmp_ops:
+        ops.append(OperationSpec(
+            name=f'cmp_{oname}_arr_arr',
+            kind='compare',
+            op_expr=oexpr,
+            left_type_expr='&PyArray_Type',
+            right_type_expr='&PyArray_Type',
+            summary=summary,
+        ))
+        for tname, texpr in scalar_types:
+            ops.append(OperationSpec(
+                name=f'cmp_{oname}_arr_{tname}',
+                kind='compare',
+                op_expr=oexpr,
+                left_type_expr='&PyArray_Type',
+                right_type_expr=texpr,
+                summary=summary,
+            ))
+            ops.append(OperationSpec(
+                name=f'cmp_{oname}_{tname}_arr',
+                kind='compare',
+                op_expr=oexpr,
+                left_type_expr=texpr,
+                right_type_expr='&PyArray_Type',
+                summary=summary,
+            ))
 
     callable_slots = [
         'add', 'subtract', 'multiply', 'true_divide', 'power', 'negative',
-        'minimum', 'maximum', 'less', 'less_equal', 'logical_and', 'matmul',
+        'minimum', 'maximum', 'less', 'less_equal', 'greater', 'greater_equal',
+        'equal', 'not_equal', 'logical_and', 'matmul',
         'sqrt', 'exp', 'tanh', 'absolute', 'fabs',
         'dot', 'mean', 'add_outer', 'maximum_reduce', 'add_reduce',
     ]
@@ -131,7 +150,7 @@ def build_numpy_abi_spec() -> ProviderAbiSpec:
     return ProviderAbiSpec(
         prefix='numpy_cj',
         provider_name='numpy-semantic',
-        abi_version=8,
+        abi_version=9,
         supports_single_node_regions=True,
         supports_store_fusion=True,
         supports_counted_loops=True,

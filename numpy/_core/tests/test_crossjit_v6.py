@@ -21,10 +21,10 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_abi_v8_registered():
+def test_abi_v9_registered():
     umath._crossjit_reset_stats()
     stats = umath._crossjit_stats()
-    assert stats['provider_abi_version'] == 8
+    assert stats['provider_abi_version'] == 9
 
 
 @pytest.mark.parametrize('dtype', [np.float32, np.float64])
@@ -427,3 +427,306 @@ def test_custom_ufunc_named_tanh_not_hijacked():
     assert abs(actual - expected) < 1e-10
     stats = umath._crossjit_stats()
     assert stats['v4_loop_lifted_exec_hit'] == 0
+
+
+def test_stage_b_global_rebind_delete_and_shared_code():
+    import types
+
+    ns = {'np': np, 'reducer': np.sum}
+    exec(
+        compile(
+            'def conv_fn(K, H, W, x, weights, out):\n'
+            '    for i in range(H):\n'
+            '        for j in range(W):\n'
+            '            out[:, i, j, :] = reducer(\n'
+            '                x[:, i:i+K, j:j+K, :, np.newaxis] * weights[np.newaxis, :, :, :],\n'
+            '                axis=(1, 2, 3))\n',
+            '<crossjit_stage_b_rebind>',
+            'exec',
+        ),
+        ns,
+    )
+    fn = ns['conv_fn']
+    K, H, W = 2, 6, 6
+    inp = np.arange(1 * 7 * 7 * 2, dtype=np.float32).reshape(1, 7, 7, 2) / 100
+    weights = np.ones((2, 2, 2, 3), dtype=np.float32)
+    out = np.zeros((1, 6, 6, 3), dtype=np.float32)
+    for _ in range(32):
+        fn(K, H, W, inp, weights, out)
+    umath._crossjit_reset_stats()
+    out.fill(0)
+    fn(K, H, W, inp, weights, out)
+    expected_orig = out.copy()
+    st = umath._crossjit_stats()
+    assert st['v4_conv2d_exec_hit'] >= 1
+    assert st['v4_loop_lifted_exec_hit'] >= 1
+
+    # Rebind global reducer
+    ns['reducer'] = lambda a, axis: np.sum(a, axis=axis) + 100.0
+    out.fill(0)
+    fn(K, H, W, inp, weights, out)
+    np.testing.assert_allclose(out, expected_orig + 100.0, rtol=1e-5, atol=1e-5)
+
+    # Shared code object with different globals
+    other_fn = types.FunctionType(
+        fn.__code__,
+        {'np': np, 'reducer': lambda a, axis: np.sum(a, axis=axis) + 200.0},
+    )
+    out2 = np.zeros_like(out)
+    other_fn(K, H, W, inp, weights, out2)
+    np.testing.assert_allclose(out2, expected_orig + 200.0, rtol=1e-5, atol=1e-5)
+
+    # Delete global reducer -> NameError
+    del ns['reducer']
+    with pytest.raises(NameError):
+        fn(K, H, W, inp, weights, out)
+
+
+def test_stage_b_seidel_neighbor_perturbation_and_fpe():
+    ns = {'np': np}
+    exec(
+        compile(
+            'def seidel_perturbed(N, A):\n'
+            '    for i in range(1, N - 1):\n'
+            '        A[i, 1:-1] += (A[i, :-2] + A[i - 1, 1:-1] + A[i - 1, 2:] +\n'
+            '                       A[i, 2:] + A[i + 1, :-2] + A[i + 1, 1:-1] +\n'
+            '                       A[i + 1, 2:])\n'
+            '        for j in range(1, N - 1):\n'
+            '            A[i, j] += A[i, j - 1]\n'
+            '            A[i, j] /= 9.0\n'
+            'def seidel_canonical(TSTEPS, N, A):\n'
+            '    for t in range(0, TSTEPS - 1):\n'
+            '        for i in range(1, N - 1):\n'
+            '            A[i, 1:-1] += (A[i - 1, :-2] + A[i - 1, 1:-1] + A[i - 1, 2:] +\n'
+            '                           A[i, 2:] + A[i + 1, :-2] + A[i + 1, 1:-1] +\n'
+            '                           A[i + 1, 2:])\n'
+            '            for j in range(1, N - 1):\n'
+            '                A[i, j] += A[i, j - 1]\n'
+            '                A[i, j] /= 9.0\n',
+            '<crossjit_stage_b_seidel>',
+            'exec',
+        ),
+        ns,
+    )
+    N = 24
+    init = np.arange(N * N, dtype=np.float64).reshape(N, N) / 1000.0
+    for _ in range(32):
+        ns['seidel_perturbed'](N, init.copy())
+    umath._crossjit_reset_stats()
+    a_pert = init.copy()
+    ns['seidel_perturbed'](N, a_pert)
+    assert umath._crossjit_stats()['v4_seidel_exec_hit'] == 0
+
+    ref_pert = init.copy()
+    for i in range(1, N - 1):
+        ref_pert[i, 1:-1] += (
+            ref_pert[i, :-2] + ref_pert[i - 1, 1:-1] + ref_pert[i - 1, 2:]
+            + ref_pert[i, 2:] + ref_pert[i + 1, :-2] + ref_pert[i + 1, 1:-1]
+            + ref_pert[i + 1, 2:]
+        )
+        for j in range(1, N - 1):
+            ref_pert[i, j] += ref_pert[i, j - 1]
+            ref_pert[i, j] /= 9.0
+    np.testing.assert_allclose(a_pert, ref_pert, rtol=1e-12, atol=1e-12)
+
+    for _ in range(32):
+        ns['seidel_canonical'](2, N, init.copy())
+    umath._crossjit_reset_stats()
+    ns['seidel_canonical'](2, N, init.copy())
+    assert umath._crossjit_stats()['v4_seidel_exec_hit'] >= 1
+
+    bad = np.ones((N, N), dtype=np.float64)
+    bad[N // 2:, :] = 1e308
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        with pytest.raises(RuntimeWarning):
+            ns['seidel_canonical'](2, N, bad)
+    assert int(np.isinf(bad).sum()) == 0
+
+
+def test_stage_b_softmax_directed_edge_and_reverse_sub():
+    ns = {'np': np}
+    exec(
+        compile(
+            'def sm_pos(x):\n'
+            '    t1 = np.max(x, axis=-1, keepdims=True)\n'
+            '    t2 = np.exp(x - t1)\n'
+            '    t3 = np.sum(t2, axis=-1, keepdims=True)\n'
+            '    return t2 / t3\n'
+            'def sm_rev(x):\n'
+            '    t1 = np.max(x, axis=-1, keepdims=True)\n'
+            '    t2 = np.exp(t1 - x)\n'
+            '    t3 = np.sum(t2, axis=-1, keepdims=True)\n'
+            '    return t2 / t3\n',
+            '<crossjit_stage_b_softmax>',
+            'exec',
+        ),
+        ns,
+    )
+    x = np.linspace(-2.0, 2.0, 64 * 64, dtype=np.float32).reshape(64, 64)
+    for _ in range(32):
+        ns['sm_pos'](x)
+    umath._crossjit_reset_stats()
+    y = ns['sm_pos'](x)
+    assert umath._crossjit_stats()['v4_softmax_exec_hit'] >= 1
+    ref = np.exp(x - x.max(axis=-1, keepdims=True))
+    np.testing.assert_allclose(y, ref / ref.sum(axis=-1, keepdims=True), rtol=1e-5, atol=1e-6)
+
+    for _ in range(32):
+        ns['sm_rev'](x)
+    umath._crossjit_reset_stats()
+    y_rev = ns['sm_rev'](x)
+    assert umath._crossjit_stats()['v4_softmax_exec_hit'] == 0
+    ref_rev = np.exp(x.max(axis=-1, keepdims=True) - x)
+    np.testing.assert_allclose(y_rev, ref_rev / ref_rev.sum(axis=-1, keepdims=True), rtol=1e-5, atol=1e-6)
+
+
+def test_stage_b_nested_partial_restart_rollback():
+    ns = {'np': np}
+    exec(
+        compile(
+            'def restart_dyn(N, A):\n'
+            '    for i in range(1, N - 1):\n'
+            '        A[i, 1:-1] += (A[i - 1, :-2] + A[i - 1, 1:-1] + A[i - 1, 2:] +\n'
+            '                       A[i, 2:] + A[i + 1, :-2] + A[i + 1, 1:-1] +\n'
+            '                       A[i + 1, 2:])\n'
+            '        for j in range(1, i + 5):\n'
+            '            A[i, j] += A[i, j - 1]\n'
+            '            A[i, j] /= 9.0\n',
+            '<crossjit_stage_b_restart>',
+            'exec',
+        ),
+        ns,
+    )
+    N = 24
+    wide = np.arange(32 * 32, dtype=np.float64).reshape(32, 32) / 1000.0
+    for _ in range(32):
+        ns['restart_dyn'](N, wide.copy())
+    init = np.arange(N * N, dtype=np.float64).reshape(N, N) / 1000.0
+    a_jit = init.copy()
+    with pytest.raises(IndexError):
+        ns['restart_dyn'](N, a_jit)
+    a_ref = init.copy()
+    with pytest.raises(IndexError):
+        for i in range(1, N - 1):
+            a_ref[i, 1:-1] += (
+                a_ref[i - 1, :-2] + a_ref[i - 1, 1:-1] + a_ref[i - 1, 2:]
+                + a_ref[i, 2:] + a_ref[i + 1, :-2] + a_ref[i + 1, 1:-1]
+                + a_ref[i + 1, 2:]
+            )
+            for j in range(1, i + 5):
+                a_ref[i, j] += a_ref[i, j - 1]
+                a_ref[i, j] /= 9.0
+    np.testing.assert_allclose(a_jit, a_ref, rtol=1e-12, atol=1e-12)
+
+
+def test_stage_b_trmm_fpe_finite_overflow():
+    ns = {'np': np}
+    exec(
+        compile(
+            'def trmm_fn(alpha, A, B):\n'
+            '    for i in range(B.shape[0]):\n'
+            '        for j in range(B.shape[1]):\n'
+            '            B[i, j] += np.dot(A[i + 1:, i], B[i + 1:, j])\n'
+            '    B *= alpha\n',
+            '<crossjit_stage_b_trmm>',
+            'exec',
+        ),
+        ns,
+    )
+    A = np.zeros((65, 65), dtype=np.float64)
+    A[-1, -2] = 1.0
+    B0 = np.ones((65, 80), dtype=np.float64)
+    for _ in range(35):
+        ns['trmm_fn'](1.0, A, B0.copy())
+    umath._crossjit_reset_stats()
+    ns['trmm_fn'](1.0, A, B0.copy())
+    assert umath._crossjit_stats()['v4_trmm_exec_hit'] >= 1
+
+    B = B0.copy()
+    B[-2:, 1] = np.finfo(np.float64).max
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        with pytest.raises(RuntimeWarning):
+            ns['trmm_fn'](1.0, A, B)
+    assert B[-2, :3].tolist() == [2.0, np.finfo(np.float64).max, 1.0]
+
+
+def test_stage_c_coexistence_and_custom_attr_side_effects():
+    class CustomRowList:
+        def __init__(self, rows):
+            self.rows = rows
+        def __getitem__(self, idx):
+            return self.rows[idx[0] if isinstance(idx, tuple) else idx]
+        def __setitem__(self, idx, v):
+            self.rows[idx[0] if isinstance(idx, tuple) else idx] = v
+
+    class SideEffectObj:
+        def __init__(self, arr):
+            self._arr = arr
+            self.copy_calls = 0
+            self.shape_calls = 0
+        def copy(self):
+            self.copy_calls += 1
+            return self._arr.copy()
+        @property
+        def shape(self):
+            self.shape_calls += 1
+            return self._arr.shape
+        def __getitem__(self, idx):
+            return self._arr[idx]
+        def __setitem__(self, idx, val):
+            self._arr[idx] = val
+
+    ns = {'np': np}
+    exec(
+        compile(
+            'def loop_dag(n, out, a, b):\n'
+            '    for i in range(n):\n'
+            '        out[i, :] = (a[i, :] + b[i, :]) * 2.0 + 1.0\n'
+            'def copy_loop(steps, p):\n'
+            '    for _ in range(steps):\n'
+            '        pn = p.copy()\n'
+            '        p[1:-1, 1:-1] = 0.25 * (pn[1:-1, 2:] + pn[1:-1, :-2] + pn[2:, 1:-1] + pn[:-2, 1:-1])\n'
+            'def shape_loop(B):\n'
+            '    for i in range(B.shape[0]):\n'
+            '        for j in range(B.shape[1]):\n'
+            '            B[i, j] += 1.0\n',
+            '<crossjit_stage_c_coex>',
+            'exec',
+        ),
+        ns,
+    )
+    N, M = 100, 64
+    a = np.arange(N * M, dtype=np.float64).reshape(N, M)
+    b = np.ones((N, M), dtype=np.float64)
+    out = np.zeros((N, M), dtype=np.float64)
+    expected = (a + b) * 2.0 + 1.0
+    for _ in range(40):
+        ns['loop_dag'](N, out, a, b)
+
+    # A -> B -> A coexistence
+    b_out = CustomRowList([np.zeros(M, dtype=np.float64) for _ in range(N)])
+    b_a = CustomRowList([a[i].copy() for i in range(N)])
+    b_b = CustomRowList([b[i].copy() for i in range(N)])
+    ns['loop_dag'](N, b_out, b_a, b_b)
+    for i in range(N):
+        np.testing.assert_allclose(b_out[i], expected[i])
+    umath._crossjit_reset_stats()
+    out.fill(0)
+    ns['loop_dag'](N, out, a, b)
+    np.testing.assert_allclose(out, expected)
+    assert umath._crossjit_stats()['v4_loop_lifted_exec_hit'] >= 1
+
+    # Custom .copy() and .shape side effects preserved after ndarray warmup
+    base = np.ones((8, 8), dtype=np.float64)
+    for _ in range(35):
+        ns['copy_loop'](4, base.copy())
+        ns['shape_loop'](base.copy())
+    se = SideEffectObj(base.copy())
+    ns['copy_loop'](4, se)
+    assert se.copy_calls == 4
+    se2 = SideEffectObj(base.copy())
+    ns['shape_loop'](se2)
+    assert se2.shape_calls == 1 + 8
+    np.testing.assert_allclose(se2._arr, 2.0)

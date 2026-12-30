@@ -2704,3 +2704,6 @@ extend_all(numerictypes)
 extend_all(arrayprint)
 extend_all(_asarray)
 extend_all(_ufunc_config)
+
+if hasattr(multiarray._multiarray_umath, '_crossjit_register_intrinsic'):
+    multiarray._multiarray_umath._crossjit_register_intrinsic(outer, 32)
